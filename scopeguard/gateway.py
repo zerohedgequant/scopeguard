@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from . import engine as eng
 from .classify import RANK, classify_text
 from .db import Asset, Tenant, utcnow
+from .policy import Access, wall_crossing
 
 router = APIRouter()
 
@@ -171,27 +172,32 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
     guarded = method in ("tools/call", "resources/read")
     task = confidence = d = res = None
     tool = action = uri = dest = None
+    flags = eng.ToolFlags()
 
     if guarded:
         if method == "tools/call":
             tool = params.get("name")
-            action, uri, dest = eng.map_tool_call(agent.tool_map, tool, params.get("arguments") or {})
+            args = params.get("arguments") or {}
+            action, uri, dest = eng.map_tool_call(agent.tool_map, tool, args)
+            flags = eng.tool_flags(agent.tool_map, tool, args)
         else:
             action, uri = "read", str(params.get("uri", ""))
         task, confidence = eng.find_task(db, agent, x_task_id)
-        d, res = eng.check(db, tenant, agent, task, action, uri, dest)
+        d, res = eng.check(db, tenant, agent, task, action, uri, dest, flags=flags)
         if not d.proceeds:
             approval = None
             if d.action == "approve_required" and task is not None:
-                approval = eng.request_approval(db, tenant, agent, task, d, uri)
+                approval = eng.request_approval(db, tenant, agent, task, d, uri, flags)
             ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=d.action,
                             reasons=d.reasons, res=res, confidence=confidence,
                             severity=d.severity(res.sensitivity), tool=tool, destination=dest,
                             detail={"crossing": list(d.crossing.groups) if d.crossing else None,
                                     "approval_id": approval.id if approval else None})
             if approval:
-                return rpc_error(rpc_id, ERR_PENDING, "Pending compliance approval (information barrier)",
-                                 {"approval_id": approval.id, "groups": list(d.crossing.groups), "event_seq": ev.seq})
+                what = "information barrier" if approval.kind == "wall" else "high-risk action"
+                return rpc_error(rpc_id, ERR_PENDING, f"Pending approval ({what})",
+                                 {"approval_id": approval.id, "kind": approval.kind,
+                                  "groups": [approval.group_a, approval.group_b], "event_seq": ev.seq})
             return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
                              {"reasons": d.reasons, "event_seq": ev.seq})
 
@@ -228,15 +234,27 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
             if task is not None and RANK[res.sensitivity] > RANK[task.sensitivity_ceiling]:
                 reasons.append("response_withheld")
                 final = "deny" if tenant.mode == "enforce" else "flag"
+        # Walls on content: restricted-list names in what came back put the content in their group.
+        rl = eng.scan_restricted(db, tenant, text)
+        if rl.hits and task is not None:
+            content = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=rl.groups)
+            crossing = wall_crossing(eng.owner_groups(db, agent), eng.task_view(task), content,
+                                     eng.barriers_for(db, tenant.id), eng.approved_crossings(db, task, utcnow()))
+            res.groups = sorted(set(res.groups) | set(rl.groups))
+            res.mnpi = res.mnpi or rl.mnpi
+            if crossing:
+                reasons.append("wall_crossing")
+                final = "deny" if tenant.mode == "enforce" else "flag"
         withheld = final == "deny"
         if not withheld:
-            eng.commit_effects(db, task, action, res, d)
+            eng.commit_effects(db, task, action, res, d, flags)
         ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=final, reasons=reasons,
                         res=res, confidence=confidence,
                         severity="high" if "response_withheld" in reasons else d.severity(res.sensitivity),
                         tool=tool, destination=dest, nbytes=len(up.content),
                         snippet=cls.redacted_snippet if cls else None,
-                        detail={"pii_counts": cls.counts if cls else {}})
+                        detail={"pii_counts": cls.counts if cls else {},
+                                "restricted_hits": rl.hits})
         if withheld:
             return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
                              {"reasons": reasons, "event_seq": ev.seq})

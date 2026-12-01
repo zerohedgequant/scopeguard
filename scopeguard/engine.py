@@ -6,6 +6,8 @@ The gateway (MCP proxy) and the SDK endpoint (/v1/decide) both call
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -49,6 +51,7 @@ class ResourceInfo:
     groups: list[str]
     tags: list[str]
     known: bool  # matched a rule or was classified before
+    mnpi: bool = False
 
 
 def resolve_resource(db: Session, tenant: Tenant, uri: str) -> ResourceInfo:
@@ -70,7 +73,83 @@ def resolve_resource(db: Session, tenant: Tenant, uri: str) -> ResourceInfo:
         tags.update(cached.tags or [])
     if not levels:
         levels.append(tenant.default_sensitivity)
-    return ResourceInfo(max_level(*levels), sorted(groups), sorted(tags), known)
+    # Restricted-list names in the URI itself (deals://ProjectAtlas/...) count too.
+    rl = scan_restricted(db, tenant, uri)
+    groups.update(rl.groups)
+    if rl.mnpi:
+        tags.add("mnpi")
+        levels.append("restricted")
+    return ResourceInfo(max_level(*levels), sorted(groups), sorted(tags), known or bool(rl.hits), rl.mnpi)
+
+
+# ---------------------------------------------------------------- restricted list / MNPI
+@dataclass
+class RestrictedHits:
+    groups: list[str]
+    mnpi: bool
+    hits: list[str]
+
+
+def scan_restricted(db: Session, tenant: Tenant, text: str) -> RestrictedHits:
+    """Find restricted-list terms in text. Tickers match case-sensitively as whole words
+    ("INFY" but not "infy" in a URL slug); names and deal codes match case-insensitively."""
+    from .db import RestrictedTerm
+    now = utcnow()
+    groups, hits, mnpi = set(), [], False
+    if not text:
+        return RestrictedHits([], False, [])
+    for t in db.execute(select(RestrictedTerm).where(RestrictedTerm.tenant_id == tenant.id)).scalars():
+        if t.expires_at and t.expires_at < now:
+            continue
+        flags = 0 if t.kind == "ticker" else re.IGNORECASE
+        if re.search(r"(?<![\w])" + re.escape(t.term) + r"(?![\w])", text, flags):
+            groups.add(t.group)
+            hits.append(t.term)
+            mnpi = mnpi or t.mnpi
+    return RestrictedHits(sorted(groups), mnpi, sorted(set(hits)))
+
+
+# ---------------------------------------------------------------- high-risk actions
+@dataclass
+class ToolFlags:
+    trading: bool = False
+    needs_approval: bool = False
+    action_key: str | None = None
+    summary: str | None = None
+
+
+def tool_flags(tool_map: dict, tool: str | None, args: dict | None) -> ToolFlags:
+    """Read a tool's risk settings from the tool map, e.g.
+        "pay_vendor": {"action": "send", "uri": "payments://{vendor}",
+                       "approval": {"arg": "amount", "gt": 100000}}
+        "place_order": {"action": "write", "uri": "oms://{symbol}", "trading": true, "approval": true}
+    """
+    spec = (tool_map or {}).get(tool or "") or {}
+    args = args or {}
+    rule = spec.get("approval")
+    need = False
+    if rule is True:
+        need = True
+    elif isinstance(rule, dict) and rule.get("arg") in args:
+        try:
+            v = float(args[rule["arg"]])
+            need = ("gt" in rule and v > float(rule["gt"])) or ("gte" in rule and v >= float(rule["gte"]))
+        except (TypeError, ValueError):
+            need = True  # can't read the amount: treat as high-risk
+    key = hashlib.sha256(json.dumps({"tool": tool, "args": args}, sort_keys=True, default=str).encode()).hexdigest()
+    summary = f"{tool}(" + ", ".join(f"{k}={str(v)[:40]}" for k, v in sorted(args.items())) + ")"
+    return ToolFlags(bool(spec.get("trading")), need, key, summary[:300])
+
+
+def action_approval(db: Session, task: Task | None, action_key: str | None, now: datetime) -> Approval | None:
+    if task is None or not action_key:
+        return None
+    for a in db.execute(select(Approval).where(Approval.task_id == task.id, Approval.kind == "action",
+                                               Approval.action_key == action_key, Approval.status == "approved",
+                                               Approval.used_at.is_(None))).scalars():
+        if a.expires_at is None or a.expires_at > now:
+            return a
+    return None
 
 
 def remember_classification(db: Session, tenant: Tenant, uri: str, sensitivity: str,
@@ -142,7 +221,7 @@ def find_task(db: Session, agent: Agent, task_id: str | None) -> tuple[Task | No
 
 def task_view(t: Task) -> TaskView:
     return TaskView(t.id, t.status, t.expires_at, list(t.allowed_scopes), t.sensitivity_ceiling,
-                    list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups))
+                    list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups), bool(t.mnpi))
 
 
 def owner_groups(db: Session, agent: Agent) -> list[str]:
@@ -168,16 +247,21 @@ def approved_crossings(db: Session, task: Task | None, now: datetime) -> set[tup
     if task is None:
         return set()
     rows = db.execute(select(Approval).where(
-        Approval.task_id == task.id, Approval.status == "approved")).scalars()
+        Approval.task_id == task.id, Approval.status == "approved", Approval.kind == "wall")).scalars()
     return {pair(a.group_a, a.group_b) for a in rows if a.expires_at is None or a.expires_at > now}
 
 
 # ---------------------------------------------------------------- the main entry
 def check(db: Session, tenant: Tenant, agent: Agent, task: Task | None, action: str, uri: str,
-          destination: str | None = None, now: datetime | None = None) -> tuple[Decision, ResourceInfo]:
+          destination: str | None = None, now: datetime | None = None,
+          flags: ToolFlags | None = None) -> tuple[Decision, ResourceInfo]:
     now = now or utcnow()
+    flags = flags or ToolFlags()
     res = resolve_resource(db, tenant, uri)
-    access = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=res.groups, destination=destination)
+    access = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=res.groups, destination=destination,
+                    trading=flags.trading, needs_approval=flags.needs_approval,
+                    approved=action_approval(db, task, flags.action_key, now) is not None,
+                    internal_domains=list(tenant.internal_domains or []))
     d = evaluate(now=now, mode=tenant.mode, approvals_enabled=tenant.approvals_enabled,
                  agent_status=agent.status, owner_group=owner_groups(db, agent),
                  task=task_view(task) if task else None, access=access,
@@ -185,18 +269,28 @@ def check(db: Session, tenant: Tenant, agent: Agent, task: Task | None, action: 
     if d.action == "approve_required" and d.crossing and task is not None:
         # Compliance already said no to this pair for this task: do not ask again.
         denied = db.execute(select(Approval).where(
-            Approval.task_id == task.id, Approval.status == "denied",
+            Approval.task_id == task.id, Approval.status == "denied", Approval.kind == "wall",
             Approval.group_a == d.crossing.groups[0], Approval.group_b == d.crossing.groups[1])).first()
         if denied:
             d = Decision("deny", d.reasons + ["crossing_denied"], d.crossing, d.new_groups)
     return d, res
 
 
-def commit_effects(db: Session, task: Task | None, action: str, res: ResourceInfo, d: Decision) -> None:
+def commit_effects(db: Session, task: Task | None, action: str, res: ResourceInfo, d: Decision,
+                   flags: ToolFlags | None = None) -> None:
     """Only accesses that actually happen count against the budget and grow the taint set.
     A denied read put no data in the agent's context, so it must not taint the task."""
-    if task is None or not d.proceeds or action not in ("read", "query", "tool_call"):
+    if task is None or not d.proceeds:
         return
+    if flags and flags.needs_approval:  # an action approval covers exactly one call
+        used = action_approval(db, task, flags.action_key, utcnow())
+        if used:
+            used.used_at = utcnow()
+            db.commit()
+    if action not in ("read", "query", "tool_call"):
+        return
+    if res.mnpi:
+        task.mnpi = True
     task.reads_so_far += 1
     task.touched_groups = sorted(set(task.touched_groups) | set(res.groups))
     if RANK[res.sensitivity] > RANK[task.max_sensitivity_read]:
@@ -204,17 +298,27 @@ def commit_effects(db: Session, task: Task | None, action: str, res: ResourceInf
     db.commit()
 
 
-def request_approval(db: Session, tenant: Tenant, agent: Agent, task: Task, d: Decision, uri: str) -> Approval:
-    a, b = d.crossing.groups
-    existing = db.execute(select(Approval).where(
-        Approval.task_id == task.id, Approval.group_a == a, Approval.group_b == b,
-        Approval.status == "pending")).scalar_one_or_none()
+def request_approval(db: Session, tenant: Tenant, agent: Agent, task: Task, d: Decision, uri: str,
+                     flags: ToolFlags | None = None) -> Approval:
+    """Open (or reuse) the pending approval this decision needs. Wall first, then the action."""
+    from .alerts import approval_blocks, post_slack
+    if d.crossing and "wall_crossing" in d.reasons:
+        a, b = d.crossing.groups
+        q = select(Approval).where(Approval.task_id == task.id, Approval.kind == "wall", Approval.group_a == a,
+                                   Approval.group_b == b, Approval.status == "pending")
+        ap = Approval(tenant_id=tenant.id, task_id=task.id, agent_id=agent.id, group_a=a, group_b=b,
+                      resource_uri=uri, kind="wall")
+    else:
+        q = select(Approval).where(Approval.task_id == task.id, Approval.kind == "action",
+                                   Approval.action_key == flags.action_key, Approval.status == "pending")
+        ap = Approval(tenant_id=tenant.id, task_id=task.id, agent_id=agent.id, group_a="action",
+                      group_b=(flags.summary or "").split("(")[0], resource_uri=uri, kind="action",
+                      action_key=flags.action_key, summary=flags.summary)
+    existing = db.execute(q).scalar_one_or_none()
     if existing:
         return existing
-    ap = Approval(tenant_id=tenant.id, task_id=task.id, agent_id=agent.id, group_a=a, group_b=b, resource_uri=uri)
     db.add(ap)
     db.commit()
-    from .alerts import approval_blocks, post_slack
     post_slack(tenant, approval_blocks(ap, agent.name, task.purpose))
     return ap
 

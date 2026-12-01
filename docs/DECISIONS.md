@@ -71,6 +71,18 @@ With SCIM the IdP pushes changes to us the moment HR acts. Polling would leave a
 ## 23. Helm chart: one writer, keep the volume
 The chart pins one replica with a `Recreate` rollout and marks the PVC `keep`. Availability matters less than never forking or deleting the audit chain. Scaling out means moving to Postgres with row locks first.
 
+## 24. Walls on content, not just folders
+Deal files are often saved in the wrong folder. The restricted list (deal codes, tickers, names) is matched against what a tool *returns*. A hit puts that content into the term's group, and the response is withheld if that crosses a wall given the task's taint. Tickers match case-sensitively as whole words ("ZENITH", not "zenith" in a URL). Names and code words match case-insensitively.
+
+## 25. MNPI is sticky for the task
+After a task reads MNPI, no send may leave the firm's `internal_domains` and no `trading` tool may run, for the rest of the task. That is stricter than the task's own destination allowlist, because inside information leaking through a "legitimate" channel is still a leak. Compliance can't approve it from inside ScopeGuard. The fix is a new task without the MNPI read.
+
+## 26. Action approvals are per call and single use
+An approval is bound to a hash of the tool name plus its exact arguments. Approving "pay acme ₹7.5 lakh" doesn't approve ₹7.6 lakh, and doesn't approve the same payment twice. It also applies in monitor mode, because the firm configured it explicitly for that tool.
+
+## 27. RAG filter evaluates chunks in order and charges no read budget
+Retrieval returns many chunks at once. Admitting chunk 1 grows the taint set, so chunk 3 can then be dropped as a wall crossing, the same as two sequential reads. Charging `max_reads` per chunk would exhaust the budget on one query, so the call is logged once with kept and dropped lists.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.

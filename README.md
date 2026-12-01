@@ -35,6 +35,9 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
 | Identity sync | SCIM 2.0 for Okta and Entra ID at `/scim/v2`. Directory groups drive walls, and a leaver's agents are quarantined automatically. See [docs/IDENTITY.md](docs/IDENTITY.md). |
 | Kubernetes | A hardened Helm chart in `deploy/helm/scopeguard`. See [docs/DEPLOY.md](docs/DEPLOY.md). |
+| Restricted list / MNPI | `POST /v1/restricted-list` takes tickers, companies, deal codes and people. A hit in content (not just the path) puts that content behind walls. Once a task has read MNPI, it can't send outside `internal_domains` or call a `trading` tool. Deal codes in LLM prompts are blocked. |
+| Action approvals | Mark a tool `"approval": true` or `{"arg": "amount", "gt": 100000}` in the tool map. That exact call then waits for a named approver (API, dashboard or Slack). An approval covers one use only, and it applies even in monitor mode. |
+| Permission-aware RAG | `POST /v1/rag/filter` (SDK: `agent.filter_chunks`) drops retrieved chunks the task may not see (scope, ceiling, walls, restricted names) before they reach the model. |
 | Upgrades | Additive schema changes are applied automatically at startup, so existing data is kept. |
 
 ## LLM proxy (for firms that don't use MCP)

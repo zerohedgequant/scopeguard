@@ -57,6 +57,8 @@ class Tenant(Base):
     slack_signing_secret: Mapped[str | None] = mapped_column(String, nullable=True)
     # LLM proxy: tokenize (redact, restore in reply) | mask (redact, keep masked) | off (count only)
     llm_mode: Mapped[str] = mapped_column(String, default="tokenize")
+    # Domains that count as inside the firm (for MNPI egress); empty = no send allowed after MNPI.
+    internal_domains: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -132,6 +134,8 @@ class Task(Base):
     reads_so_far: Mapped[int] = mapped_column(Integer, default=0)
     # Taint set: groups whose data this task has already read. Only grows.
     touched_groups: Mapped[list] = mapped_column(JSON, default=list)
+    # True once the task has read material non-public information (restricted-list hit).
+    mnpi: Mapped[bool] = mapped_column(Boolean, default=False)
     # Highest sensitivity read so far; used to stop exfiltration after a sensitive read.
     max_sensitivity_read: Mapped[str] = mapped_column(String, default="public")
     status: Mapped[str] = mapped_column(String, default="open")  # open | closed
@@ -174,6 +178,26 @@ class ResourceTag(Base):
     classified_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class RestrictedTerm(Base):
+    """Restricted / watch list entry: a ticker, company, deal code name or person.
+
+    When it appears in content an agent reads, the content joins `group` for
+    wall checks (walls on content, not just folders), and `mnpi` marks the
+    task so nothing more may leave the firm or reach a trading tool.
+    """
+
+    __tablename__ = "restricted_terms"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("rt"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    term: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String, default="company")  # ticker | company | deal_code | person
+    group: Mapped[str] = mapped_column(String)
+    mnpi: Mapped[bool] = mapped_column(Boolean, default=True)
+    added_by: Mapped[str] = mapped_column(String, default="compliance")
+    added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Barrier(Base):
     """An information barrier: a pair of groups whose data must not mix."""
 
@@ -196,6 +220,11 @@ class Approval(Base):
     group_a: Mapped[str] = mapped_column(String)
     group_b: Mapped[str] = mapped_column(String)
     resource_uri: Mapped[str] = mapped_column(String)
+    kind: Mapped[str] = mapped_column(String, default="wall")  # wall | action
+    # For action approvals: hash of tool + arguments, so an approval covers exactly one call.
+    action_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String, default="pending")  # pending | approved | denied
     requested_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     decided_by: Mapped[str | None] = mapped_column(String, nullable=True)

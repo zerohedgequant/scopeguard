@@ -182,6 +182,18 @@ async def llm(provider: str, path: str, request: Request, authorization: str | N
 
     body = await request.json()
     raw = json.dumps({k: body.get(k) for k in p.prompt_fields}, sort_keys=True)
+    # Deal code names and restricted-list companies must not go to an outside model.
+    rl = eng.scan_restricted(db, tenant, raw)
+    if rl.mnpi:
+        res = eng.ResourceInfo(sensitivity="restricted", groups=rl.groups, tags=["mnpi"], known=True, mnpi=True)
+        blocked = tenant.mode == "enforce"
+        eng.record(db, tenant, agent, task, action="llm/send", uri=f"llm://{provider}/{body.get('model', '?')}",
+                   decision="deny" if blocked else "flag", reasons=["mnpi_in_prompt"], res=res, confidence=1.0,
+                   severity="critical", source="llm_proxy", detail={"restricted_hits": rl.hits})
+        if blocked:
+            return JSONResponse({"error": {"type": "scopeguard_blocked", "message":
+                                           "Blocked by ScopeGuard: prompt mentions restricted-list names "
+                                           f"({', '.join(rl.hits)})"}}, 403)
     vault = Vault()
     if tenant.llm_mode != "off":
         for f in p.prompt_fields:
