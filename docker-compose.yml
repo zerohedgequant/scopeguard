@@ -1,0 +1,14 @@
+# docker compose up -d
+# docker compose exec scopeguard python -m scopeguard init-tenant --name "My NBFC"
+services:
+  scopeguard:
+    build: .
+    ports: ["8080:8080"]
+    volumes: ["sgdata:/data"]
+    environment:
+      # Hosts the gateway may forward to (your internal MCP tool servers). Comma-separated.
+      SCOPEGUARD_UPSTREAM_ALLOWLIST: "localhost,127.0.0.1,loans-mcp.internal"
+      SCOPEGUARD_SWEEP_SECONDS: "60"
+    restart: unless-stopped
+volumes:
+  sgdata: {}

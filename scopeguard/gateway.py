@@ -1,0 +1,243 @@
+"""MCP gateway: a JSON-RPC proxy that sits between an agent and its MCP tool server.
+
+The agent's MCP client is pointed at  http://scopeguard:8080/mcp  instead of the
+real server, and sends its agent key as  Authorization: Bearer sg_agent_...
+(optionally X-Task-Id: tsk_...). For every message:
+
+  initialize                -> forward; record server/client name+version (inventory)
+  tools/call, resources/read -> map to a resource URI, run the policy, log to the
+                               audit chain, then block or forward. On the way back,
+                               classify the response and withhold it if it holds
+                               data above the task's ceiling.
+  everything else           -> forward unchanged (tools/list, ping, notifications)
+
+Transport: MCP "Streamable HTTP". The upstream may answer with plain JSON or
+with a Server-Sent Events stream; we accept both and return JSON to the agent.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import socket
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, Depends, Header, Request
+from fastapi.responses import JSONResponse, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import engine as eng
+from .classify import RANK, classify_text
+from .db import Asset, Tenant, utcnow
+
+router = APIRouter()
+
+ERR_BLOCKED = -32001
+ERR_PENDING = -32002
+PASS_HEADERS = ("mcp-session-id", "mcp-protocol-version", "last-event-id")
+
+
+# ---------------------------------------------------------------- SSRF guard
+def upstream_allowed(url: str) -> tuple[bool, str]:
+    """Forward only to hosts the operator allowlisted, never to link-local/metadata.
+
+    Self-hosted gateways talk to internal tool servers on private IPs, so we
+    cannot blanket-block 10.x/192.168.x like a SaaS would. Instead: explicit
+    allowlist (SCOPEGUARD_UPSTREAM_ALLOWLIST) + always block 169.254.0.0/16
+    (cloud metadata lives at 169.254.169.254) and other link-local ranges.
+    """
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False, "upstream must be http(s)"
+    allow = [h.strip().lower() for h in os.environ.get(
+        "SCOPEGUARD_UPSTREAM_ALLOWLIST", "localhost,127.0.0.1").split(",") if h.strip()]
+    if "*" not in allow and u.hostname.lower() not in allow:
+        return False, f"upstream host {u.hostname} not in SCOPEGUARD_UPSTREAM_ALLOWLIST"
+    try:
+        for info in socket.getaddrinfo(u.hostname, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                return False, f"upstream resolves to forbidden address {ip}"
+    except socket.gaierror:
+        return False, "upstream host does not resolve"
+    return True, ""
+
+
+# ---------------------------------------------------------------- helpers
+def rpc_error(rpc_id, code: int, message: str, data: dict | None = None) -> JSONResponse:
+    err = {"code": code, "message": message}
+    if data:
+        err["data"] = data
+    return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": err})
+
+
+def parse_upstream(resp: httpx.Response, rpc_id) -> dict | None:
+    ctype = resp.headers.get("content-type", "")
+    if "text/event-stream" in ctype:
+        for block in resp.text.split("\n\n"):
+            data = "\n".join(line[5:].lstrip() for line in block.splitlines() if line.startswith("data:"))
+            if not data:
+                continue
+            try:
+                msg = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == rpc_id and ("result" in msg or "error" in msg):
+                return msg
+        return None
+    if not resp.content:
+        return None
+    return resp.json()
+
+
+def response_text(msg: dict | None) -> str:
+    """Pull the human-readable payload out of a tools/call or resources/read result."""
+    if not msg or "result" not in msg:
+        return ""
+    result = msg["result"] or {}
+    parts = []
+    for item in result.get("content", []) or []:
+        if isinstance(item, dict) and item.get("type") == "text":
+            parts.append(item.get("text", ""))
+    for item in result.get("contents", []) or []:
+        if isinstance(item, dict) and "text" in item:
+            parts.append(item["text"])
+    if "structuredContent" in result:
+        parts.append(json.dumps(result["structuredContent"]))
+    return "\n".join(parts)
+
+
+def _client(request: Request) -> httpx.Client:
+    return request.app.state.http
+
+
+def get_db(request: Request):
+    db = request.app.state.Session()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def record_assets(db: Session, agent, client_info: dict | None, server_info: dict | None) -> dict | None:
+    now = utcnow()
+    for kind, info in (("mcp_client", client_info), ("mcp_server", server_info)):
+        if not info or not info.get("name"):
+            continue
+        name, version = str(info["name"]), str(info.get("version", "unknown"))
+        a = db.execute(select(Asset).where(Asset.tenant_id == agent.tenant_id, Asset.kind == kind,
+                                           Asset.name == name, Asset.version == version)).scalar_one_or_none()
+        if a is None:
+            db.add(Asset(tenant_id=agent.tenant_id, kind=kind, name=name, version=version, agent_id=agent.id))
+        else:
+            a.last_seen = now
+    db.commit()
+    return server_info
+
+
+# ---------------------------------------------------------------- the endpoint
+@router.post("/mcp")
+@router.post("/mcp/{agent_key}")
+async def proxy(request: Request, agent_key: str | None = None, authorization: str | None = Header(None),
+                x_task_id: str | None = Header(None), db: Session = Depends(get_db)):
+    key = agent_key or (authorization[7:] if authorization and authorization.lower().startswith("bearer ") else None)
+    try:
+        rpc = await request.json()
+    except Exception:
+        return rpc_error(None, -32700, "Parse error")
+    if not isinstance(rpc, dict):
+        return rpc_error(None, -32600, "Batch requests are not supported")
+    rpc_id, method = rpc.get("id"), rpc.get("method")
+
+    agent = eng.agent_by_key(db, key) if key else None
+    if agent is None:
+        return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32000, "message": "Unknown agent key"}},
+                            status_code=401)
+    tenant = db.get(Tenant, agent.tenant_id)
+    if not agent.upstream_url:
+        return rpc_error(rpc_id, -32000, "Agent has no upstream MCP server configured")
+    ok, why = upstream_allowed(agent.upstream_url)
+    if not ok:
+        return rpc_error(rpc_id, -32000, f"Upstream refused by ScopeGuard: {why}")
+
+    fwd_headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    for h in PASS_HEADERS:
+        if h in request.headers:
+            fwd_headers[h] = request.headers[h]
+
+    params = rpc.get("params") or {}
+    guarded = method in ("tools/call", "resources/read")
+    task = confidence = d = res = None
+    tool = action = uri = dest = None
+
+    if guarded:
+        if method == "tools/call":
+            tool = params.get("name")
+            action, uri, dest = eng.map_tool_call(agent.tool_map, tool, params.get("arguments") or {})
+        else:
+            action, uri = "read", str(params.get("uri", ""))
+        task, confidence = eng.find_task(db, agent, x_task_id)
+        d, res = eng.check(db, tenant, agent, task, action, uri, dest)
+        if not d.proceeds:
+            approval = None
+            if d.action == "approve_required" and task is not None:
+                approval = eng.request_approval(db, tenant, agent, task, d, uri)
+            ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=d.action,
+                            reasons=d.reasons, res=res, confidence=confidence,
+                            severity=d.severity(res.sensitivity), tool=tool, destination=dest,
+                            detail={"crossing": list(d.crossing.groups) if d.crossing else None,
+                                    "approval_id": approval.id if approval else None})
+            if approval:
+                return rpc_error(rpc_id, ERR_PENDING, "Pending compliance approval (information barrier)",
+                                 {"approval_id": approval.id, "groups": list(d.crossing.groups), "event_seq": ev.seq})
+            return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
+                             {"reasons": d.reasons, "event_seq": ev.seq})
+
+    try:
+        up = await _client(request).post(agent.upstream_url, json=rpc, headers=fwd_headers)
+    except httpx.HTTPError as exc:
+        if guarded:
+            eng.record(db, tenant, agent, task, action=action, uri=uri, decision="error",
+                       reasons=[], res=res, confidence=confidence, tool=tool, destination=dest,
+                       detail={"upstream_error": str(exc)[:200]})
+        return rpc_error(rpc_id, -32000, "Upstream MCP server unreachable")
+
+    out_headers = {h: up.headers[h] for h in PASS_HEADERS if h in up.headers}
+    if rpc_id is None:  # notification: nothing to return
+        return Response(status_code=202, headers=out_headers)
+    msg = parse_upstream(up, rpc_id)
+    if msg is None:
+        return rpc_error(rpc_id, -32603, "Upstream returned no response")
+
+    if method == "initialize":
+        server = record_assets(db, agent, params.get("clientInfo"), (msg.get("result") or {}).get("serverInfo"))
+        eng.record_admin(db, tenant, agent.owner_email, "mcp/initialize",
+                         {"server": server, "client": params.get("clientInfo")}, agent_id=agent.id)
+
+    if guarded:
+        text = response_text(msg)
+        cls = classify_text(text) if text else None
+        final, reasons = d.action, list(d.reasons)
+        if cls:
+            sens = cls.sensitivity
+            if RANK[sens] > RANK[res.sensitivity]:
+                res.sensitivity = sens  # what came back is more sensitive than the path rules said
+            eng.remember_classification(db, tenant, uri, res.sensitivity, cls.tags, cls.content_hash)
+            if task is not None and RANK[res.sensitivity] > RANK[task.sensitivity_ceiling]:
+                reasons.append("response_withheld")
+                final = "deny" if tenant.mode == "enforce" else "flag"
+        withheld = final == "deny"
+        if not withheld:
+            eng.commit_effects(db, task, action, res, d)
+        ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=final, reasons=reasons,
+                        res=res, confidence=confidence,
+                        severity="high" if "response_withheld" in reasons else d.severity(res.sensitivity),
+                        tool=tool, destination=dest, nbytes=len(up.content),
+                        snippet=cls.redacted_snippet if cls else None,
+                        detail={"pii_counts": cls.counts if cls else {}})
+        if withheld:
+            return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
+                             {"reasons": reasons, "event_seq": ev.seq})
+    return JSONResponse(msg, headers=out_headers)

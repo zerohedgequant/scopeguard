@@ -1,0 +1,229 @@
+"""Glue between the database and the pure policy engine.
+
+The gateway (MCP proxy) and the SDK endpoint (/v1/decide) both call
+`check_and_record`, so a tool call is judged the same way whichever path it took.
+"""
+from __future__ import annotations
+
+import hashlib
+import secrets
+from dataclasses import dataclass
+from datetime import datetime
+from urllib.parse import quote, urlparse
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from . import audit
+from .alerts import maybe_alert
+from .classify import RANK, glob_match, max_level
+from .db import Agent, Approval, Barrier, Event, ResourceRule, ResourceTag, Task, Tenant, utcnow
+from .policy import Access, Decision, TaskView, evaluate, pair
+
+
+# ---------------------------------------------------------------- keys
+def new_key(kind: str) -> str:
+    """kind = 'admin' | 'agent'. 32 random bytes; shown once, stored only as a hash."""
+    return f"sg_{kind}_{secrets.token_urlsafe(32)}"
+
+
+def hash_key(key: str) -> str:
+    # Plain SHA-256 is right here (bcrypt is for low-entropy human passwords).
+    # A 256-bit random key cannot be brute-forced, and a fast hash keeps the
+    # per-call auth check under a millisecond.
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def agent_by_key(db: Session, key: str) -> Agent | None:
+    return db.execute(select(Agent).where(Agent.key_hash == hash_key(key))).scalar_one_or_none()
+
+
+def tenant_by_admin_key(db: Session, key: str) -> Tenant | None:
+    return db.execute(select(Tenant).where(Tenant.admin_key_hash == hash_key(key))).scalar_one_or_none()
+
+
+# ---------------------------------------------------------------- resources
+@dataclass
+class ResourceInfo:
+    sensitivity: str
+    groups: list[str]
+    tags: list[str]
+    known: bool  # matched a rule or was classified before
+
+
+def resolve_resource(db: Session, tenant: Tenant, uri: str) -> ResourceInfo:
+    """Layer 1 (path rules) + cached Layer 2 (content seen before). Highest sensitivity wins."""
+    levels, groups, tags, known = [], set(), set(), False
+    for r in db.execute(select(ResourceRule).where(ResourceRule.tenant_id == tenant.id)).scalars():
+        if glob_match(uri, r.pattern):
+            known = True
+            if r.sensitivity:
+                levels.append(r.sensitivity)
+            groups.update(r.groups or [])
+            tags.update(r.tags or [])
+    cached = db.execute(
+        select(ResourceTag).where(ResourceTag.tenant_id == tenant.id, ResourceTag.uri == uri)
+    ).scalar_one_or_none()
+    if cached:
+        known = True
+        levels.append(cached.sensitivity)
+        tags.update(cached.tags or [])
+    if not levels:
+        levels.append(tenant.default_sensitivity)
+    return ResourceInfo(max_level(*levels), sorted(groups), sorted(tags), known)
+
+
+def remember_classification(db: Session, tenant: Tenant, uri: str, sensitivity: str,
+                            tags: list[str], content_hash: str | None) -> None:
+    row = db.execute(
+        select(ResourceTag).where(ResourceTag.tenant_id == tenant.id, ResourceTag.uri == uri)
+    ).scalar_one_or_none()
+    if row is None:
+        row = ResourceTag(tenant_id=tenant.id, uri=uri, sensitivity=sensitivity, tags=tags)
+        db.add(row)
+    row.sensitivity, row.tags, row.content_hash, row.classified_at = sensitivity, tags, content_hash, utcnow()
+    db.commit()
+
+
+# ---------------------------------------------------------------- tool mapping
+def destination_of(value) -> str | None:
+    if value is None:
+        return None
+    v = str(value).strip()
+    if "://" in v:
+        return (urlparse(v).hostname or "").lower() or None
+    if "@" in v:
+        return v.rsplit("@", 1)[1].lower()
+    return v.lower()
+
+
+def map_tool_call(tool_map: dict, tool: str, args: dict) -> tuple[str, str, str | None]:
+    """Turn an MCP tools/call into (action, resource_uri, destination).
+
+    Argument values are percent-encoded before going into the URI template, so
+    an argument like loan_id="LN-1042/../LN-2000" becomes "LN-1042%2F..%2FLN-2000"
+    and cannot climb out of the scope. Without this, the agent (or an attacker
+    steering it) controls the URI that the scope check sees.
+    """
+    spec = (tool_map or {}).get(tool)
+    if not spec:
+        return "tool_call", f"tool://{tool}", None
+    safe = {k: quote(str(v), safe="@.") for k, v in (args or {}).items()}
+
+    class _Missing(dict):
+        def __missing__(self, key):
+            return "_"
+
+    uri = spec.get("uri", f"tool://{tool}").format_map(_Missing(safe))
+    dest = destination_of((args or {}).get(spec["destination_arg"])) if spec.get("destination_arg") else None
+    return spec.get("action", "tool_call"), uri, dest
+
+
+# ---------------------------------------------------------------- tasks
+def find_task(db: Session, agent: Agent, task_id: str | None) -> tuple[Task | None, float]:
+    """Bind this access to a task (blueprint 4.4). Returns (task, binding confidence)."""
+    if task_id:
+        t = db.get(Task, task_id)
+        if t and t.agent_id == agent.id and t.tenant_id == agent.tenant_id:
+            return t, 1.0
+        return None, 1.0
+    open_tasks = db.execute(
+        select(Task).where(Task.agent_id == agent.id, Task.status == "open")
+    ).scalars().all()
+    if len(open_tasks) == 1:
+        return open_tasks[0], 0.6
+    if len(open_tasks) > 1:
+        return None, 0.6  # ambiguous: refuse to guess which contract applies
+    last = db.execute(
+        select(Task).where(Task.agent_id == agent.id).order_by(Task.opened_at.desc()).limit(1)
+    ).scalar_one_or_none()
+    return last, 0.6  # a closed task here means post-task access
+
+
+def task_view(t: Task) -> TaskView:
+    return TaskView(t.id, t.status, t.expires_at, list(t.allowed_scopes), t.sensitivity_ceiling,
+                    list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups))
+
+
+def barriers_for(db: Session, tenant_id: str) -> set[tuple[str, str]]:
+    return {pair(b.group_a, b.group_b) for b in
+            db.execute(select(Barrier).where(Barrier.tenant_id == tenant_id)).scalars()}
+
+
+def approved_crossings(db: Session, task: Task | None, now: datetime) -> set[tuple[str, str]]:
+    if task is None:
+        return set()
+    rows = db.execute(select(Approval).where(
+        Approval.task_id == task.id, Approval.status == "approved")).scalars()
+    return {pair(a.group_a, a.group_b) for a in rows if a.expires_at is None or a.expires_at > now}
+
+
+# ---------------------------------------------------------------- the main entry
+def check(db: Session, tenant: Tenant, agent: Agent, task: Task | None, action: str, uri: str,
+          destination: str | None = None, now: datetime | None = None) -> tuple[Decision, ResourceInfo]:
+    now = now or utcnow()
+    res = resolve_resource(db, tenant, uri)
+    access = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=res.groups, destination=destination)
+    d = evaluate(now=now, mode=tenant.mode, approvals_enabled=tenant.approvals_enabled,
+                 agent_status=agent.status, owner_group=agent.owner_group,
+                 task=task_view(task) if task else None, access=access,
+                 barriers=barriers_for(db, tenant.id), approved=approved_crossings(db, task, now))
+    if d.action == "approve_required" and d.crossing and task is not None:
+        # Compliance already said no to this pair for this task: do not ask again.
+        denied = db.execute(select(Approval).where(
+            Approval.task_id == task.id, Approval.status == "denied",
+            Approval.group_a == d.crossing.groups[0], Approval.group_b == d.crossing.groups[1])).first()
+        if denied:
+            d = Decision("deny", d.reasons + ["crossing_denied"], d.crossing, d.new_groups)
+    return d, res
+
+
+def commit_effects(db: Session, task: Task | None, action: str, res: ResourceInfo, d: Decision) -> None:
+    """Only accesses that actually happen count against the budget and grow the taint set.
+    A denied read put no data in the agent's context, so it must not taint the task."""
+    if task is None or not d.proceeds or action not in ("read", "query", "tool_call"):
+        return
+    task.reads_so_far += 1
+    task.touched_groups = sorted(set(task.touched_groups) | set(res.groups))
+    if RANK[res.sensitivity] > RANK[task.max_sensitivity_read]:
+        task.max_sensitivity_read = res.sensitivity
+    db.commit()
+
+
+def request_approval(db: Session, tenant: Tenant, agent: Agent, task: Task, d: Decision, uri: str) -> Approval:
+    a, b = d.crossing.groups
+    existing = db.execute(select(Approval).where(
+        Approval.task_id == task.id, Approval.group_a == a, Approval.group_b == b,
+        Approval.status == "pending")).scalar_one_or_none()
+    if existing:
+        return existing
+    ap = Approval(tenant_id=tenant.id, task_id=task.id, agent_id=agent.id, group_a=a, group_b=b, resource_uri=uri)
+    db.add(ap)
+    db.commit()
+    return ap
+
+
+def record(db: Session, tenant: Tenant, agent: Agent | None, task: Task | None, *, action: str, uri: str | None,
+           decision: str, reasons: list[str], res: ResourceInfo | None, confidence: float,
+           severity: str = "medium", source: str = "mcp_gateway", tool: str | None = None,
+           destination: str | None = None, nbytes: int = 0, snippet: str | None = None,
+           server: dict | None = None, detail: dict | None = None) -> Event:
+    e = audit.append(
+        db, tenant.id, kind="access", source=source, agent_id=agent.id if agent else None,
+        task_id=task.id if task else None, actor=agent.owner_email if agent else None,
+        action=action, tool=tool, resource_uri=uri,
+        resource_sensitivity=res.sensitivity if res else None,
+        resource_groups=res.groups if res else [], destination=destination, bytes=nbytes,
+        decision=decision, reasons=reasons, snippet_redacted=snippet,
+        server_name=(server or {}).get("name"), server_version=(server or {}).get("version"),
+        detail=detail or {},
+    )
+    if reasons:
+        maybe_alert(db, tenant, e, severity, confidence)
+    return e
+
+
+def record_admin(db: Session, tenant: Tenant, actor: str, action: str, detail: dict,
+                 task_id: str | None = None, agent_id: str | None = None) -> Event:
+    return audit.append(db, tenant.id, kind="admin", source="api", actor=actor, action=action,
+                        task_id=task_id, agent_id=agent_id, decision="recorded", detail=detail)

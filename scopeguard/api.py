@@ -1,0 +1,552 @@
+"""Control-plane REST API: tenants, agents, contracts, walls, approvals, alerts, evidence."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import PlainTextResponse
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from . import audit
+from . import engine as eng
+from .classify import LEVELS, glob_match
+from .db import Agent, Alert, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
+from .gateway import get_db, upstream_allowed
+from .policy import pair
+from .sweeper import sweep
+
+router = APIRouter(prefix="/v1")
+
+
+# ---------------------------------------------------------------- auth
+def admin_tenant(authorization: str | None = Header(None), db: Session = Depends(get_db)) -> Tenant:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Missing admin key")
+    t = eng.tenant_by_admin_key(db, authorization[7:])
+    if t is None:
+        raise HTTPException(401, "Invalid admin key")
+    return t
+
+
+def agent_auth(authorization: str | None = Header(None), db: Session = Depends(get_db)) -> Agent:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Missing agent key")
+    a = eng.agent_by_key(db, authorization[7:])
+    if a is None:
+        raise HTTPException(401, "Invalid agent key")
+    return a
+
+
+def owned(db: Session, model, obj_id: str, tenant: Tenant):
+    """Fetch by id AND tenant. Every lookup goes through here so one tenant can never read another's rows."""
+    obj = db.get(model, obj_id)
+    if obj is None or obj.tenant_id != tenant.id:
+        raise HTTPException(404, f"{model.__name__} not found")
+    return obj
+
+
+def check_level(v: str) -> str:
+    if v not in LEVELS:
+        raise ValueError(f"must be one of {LEVELS}")
+    return v
+
+
+# ---------------------------------------------------------------- tenants
+class TenantIn(BaseModel):
+    name: str
+    mode: str = "monitor"
+
+
+@router.post("/tenants")
+def create_tenant(body: TenantIn, x_bootstrap_token: str | None = Header(None), db: Session = Depends(get_db)):
+    expected = os.environ.get("SCOPEGUARD_BOOTSTRAP_TOKEN")
+    if not expected or not x_bootstrap_token or not secrets.compare_digest(expected, x_bootstrap_token):
+        raise HTTPException(403, "Tenant creation needs X-Bootstrap-Token (set SCOPEGUARD_BOOTSTRAP_TOKEN)")
+    return create_tenant_record(db, body.name, body.mode)
+
+
+def create_tenant_record(db: Session, name: str, mode: str = "monitor") -> dict:
+    key = eng.new_key("admin")
+    t = Tenant(name=name, mode=mode, admin_key_hash=eng.hash_key(key))
+    db.add(t)
+    db.commit()
+    eng.record_admin(db, t, "bootstrap", "tenant/create", {"name": name, "mode": mode})
+    return {"tenant_id": t.id, "admin_key": key, "note": "Store the admin key now; it is not shown again."}
+
+
+class TenantPatch(BaseModel):
+    mode: str | None = None
+    approvals_enabled: bool | None = None
+    default_sensitivity: str | None = None
+    slack_webhook: str | None = None
+    changed_by: str = "admin"
+
+    @field_validator("mode")
+    @classmethod
+    def _mode(cls, v):
+        if v is not None and v not in ("monitor", "enforce"):
+            raise ValueError("mode must be monitor or enforce")
+        return v
+
+
+@router.get("/tenant")
+def get_tenant(t: Tenant = Depends(admin_tenant)):
+    return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
+            "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook)}
+
+
+@router.patch("/tenant")
+def patch_tenant(body: TenantPatch, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    t = db.get(Tenant, t.id)
+    changes = body.model_dump(exclude_none=True, exclude={"changed_by"})
+    for k, v in changes.items():
+        setattr(t, k, v)
+    db.commit()
+    changes.pop("slack_webhook", None) and changes.update(slack_webhook="(set)")
+    eng.record_admin(db, t, body.changed_by, "tenant/update", changes)
+    return get_tenant(t)
+
+
+# ---------------------------------------------------------------- agents
+class AgentIn(BaseModel):
+    name: str
+    owner_email: str
+    owner_group: str | None = None
+    upstream_url: str | None = None
+    tool_map: dict = Field(default_factory=dict)
+
+
+def agent_out(a: Agent) -> dict:
+    return {"id": a.id, "name": a.name, "owner_email": a.owner_email, "owner_group": a.owner_group,
+            "upstream_url": a.upstream_url, "tool_map": a.tool_map, "status": a.status}
+
+
+@router.post("/agents")
+def create_agent(body: AgentIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    if body.upstream_url:
+        ok, why = upstream_allowed(body.upstream_url)
+        if not ok:
+            raise HTTPException(400, why)
+    key = eng.new_key("agent")
+    a = Agent(tenant_id=t.id, key_hash=eng.hash_key(key), **body.model_dump())
+    db.add(a)
+    db.commit()
+    eng.record_admin(db, t, "admin", "agent/register", agent_out(a), agent_id=a.id)
+    return {**agent_out(a), "agent_key": key, "note": "Store the agent key now; it is not shown again."}
+
+
+@router.get("/agents")
+def list_agents(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return [agent_out(a) for a in db.execute(select(Agent).where(Agent.tenant_id == t.id)).scalars()]
+
+
+class Actor(BaseModel):
+    by: str = "admin"
+    reason: str = ""
+
+
+@router.post("/agents/{agent_id}/quarantine")
+def quarantine(agent_id: str, body: Actor, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    a = owned(db, Agent, agent_id, t)
+    a.status = "quarantined"
+    db.commit()
+    eng.record_admin(db, t, body.by, "agent/quarantine", {"reason": body.reason}, agent_id=a.id)
+    return agent_out(a)
+
+
+@router.post("/agents/{agent_id}/release")
+def release(agent_id: str, body: Actor, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    a = owned(db, Agent, agent_id, t)
+    a.status = "active"
+    db.commit()
+    eng.record_admin(db, t, body.by, "agent/release", {"reason": body.reason}, agent_id=a.id)
+    return agent_out(a)
+
+
+# ---------------------------------------------------------------- classification rules and walls
+class RuleIn(BaseModel):
+    pattern: str
+    sensitivity: str | None = None
+    groups: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("sensitivity")
+    @classmethod
+    def _lvl(cls, v):
+        return None if v is None else check_level(v)
+
+
+@router.post("/rules")
+def create_rule(body: RuleIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    r = ResourceRule(tenant_id=t.id, **body.model_dump())
+    db.add(r)
+    db.commit()
+    eng.record_admin(db, t, "admin", "rule/create", body.model_dump())
+    return {"id": r.id, **body.model_dump()}
+
+
+@router.get("/rules")
+def list_rules(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return [{"id": r.id, "pattern": r.pattern, "sensitivity": r.sensitivity, "groups": r.groups, "tags": r.tags}
+            for r in db.execute(select(ResourceRule).where(ResourceRule.tenant_id == t.id)).scalars()]
+
+
+class BarrierIn(BaseModel):
+    group_a: str
+    group_b: str
+    description: str | None = None
+    created_by: str = "compliance"
+
+
+@router.post("/barriers")
+def create_barrier(body: BarrierIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    if body.group_a == body.group_b:
+        raise HTTPException(400, "A barrier needs two different groups")
+    a, b = pair(body.group_a, body.group_b)
+    bar = Barrier(tenant_id=t.id, group_a=a, group_b=b, description=body.description)
+    db.add(bar)
+    db.commit()
+    eng.record_admin(db, t, body.created_by, "barrier/create", {"groups": [a, b], "description": body.description})
+    return {"id": bar.id, "group_a": a, "group_b": b, "description": bar.description}
+
+
+@router.get("/barriers")
+def list_barriers(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return [{"id": b.id, "group_a": b.group_a, "group_b": b.group_b, "description": b.description}
+            for b in db.execute(select(Barrier).where(Barrier.tenant_id == t.id)).scalars()]
+
+
+# ---------------------------------------------------------------- tasks (Task Contracts)
+class TaskIn(BaseModel):
+    agent_id: str
+    requested_by: str
+    purpose: str
+    allowed_scopes: list[str]
+    sensitivity_ceiling: str = "internal"
+    allowed_destinations: list[str] = Field(default_factory=list)
+    max_reads: int = Field(100, ge=1, le=100000)
+    ttl_minutes: int = Field(120, ge=1, le=7 * 24 * 60)
+    # A scope covering a whole system (loans://**) needs a written reason, kept in the audit log.
+    broad_scope_reason: str | None = None
+
+    @model_validator(mode="after")
+    def _broad(self):
+        broad = [p for p in self.allowed_scopes if p.split("://", 1)[1] in ("**", "*")]
+        if broad and not (self.broad_scope_reason and len(self.broad_scope_reason.strip()) >= 10):
+            raise ValueError(f"scopes {broad} cover a whole system; name a narrower path "
+                             "or give broad_scope_reason (10+ characters)")
+        return self
+
+    @field_validator("sensitivity_ceiling")
+    @classmethod
+    def _lvl(cls, v):
+        return check_level(v)
+
+    @field_validator("allowed_scopes")
+    @classmethod
+    def _scopes(cls, v):
+        if not v:
+            raise ValueError("at least one scope is required")
+        for p in v:
+            if "://" not in p:
+                raise ValueError(f"scope {p!r} must look like scheme://path")
+        return v
+
+
+def task_out(task: Task) -> dict:
+    return {"id": task.id, "agent_id": task.agent_id, "requested_by": task.requested_by, "purpose": task.purpose,
+            "allowed_scopes": task.allowed_scopes, "sensitivity_ceiling": task.sensitivity_ceiling,
+            "allowed_destinations": task.allowed_destinations, "max_reads": task.max_reads,
+            "reads_so_far": task.reads_so_far, "touched_groups": task.touched_groups,
+            "max_sensitivity_read": task.max_sensitivity_read, "status": task.status,
+            "broad_scope_reason": task.broad_scope_reason,
+            "opened_at": audit.iso(task.opened_at), "expires_at": audit.iso(task.expires_at),
+            "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason}
+
+
+@router.post("/tasks")
+def create_task(body: TaskIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    owned(db, Agent, body.agent_id, t)
+    now = utcnow()
+    data = body.model_dump(exclude={"ttl_minutes"})
+    task = Task(tenant_id=t.id, opened_at=now, expires_at=now + timedelta(minutes=body.ttl_minutes), **data)
+    db.add(task)
+    db.commit()
+    eng.record_admin(db, t, body.requested_by, "task/open", task_out(task), task_id=task.id, agent_id=task.agent_id)
+    return task_out(task)
+
+
+@router.get("/tasks")
+def list_tasks(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+               status: str | None = None, limit: int = Query(50, le=500)):
+    q = select(Task).where(Task.tenant_id == t.id).order_by(Task.opened_at.desc()).limit(limit)
+    if status:
+        q = q.where(Task.status == status)
+    return [task_out(x) for x in db.execute(q).scalars()]
+
+
+@router.get("/tasks/{task_id}")
+def get_task(task_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return task_out(owned(db, Task, task_id, t))
+
+
+class CloseIn(BaseModel):
+    closed_by: str = "orchestrator"
+    reason: str = "done"
+
+
+@router.post("/tasks/{task_id}/close")
+def close_task(task_id: str, body: CloseIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    task = owned(db, Task, task_id, t)
+    if task.status == "open":
+        task.status, task.closed_at, task.close_reason = "closed", utcnow(), body.reason
+        db.commit()
+        eng.record_admin(db, t, body.closed_by, "task/close", {"reason": body.reason},
+                         task_id=task.id, agent_id=task.agent_id)
+    return task_out(task)
+
+
+def event_out(e: Event) -> dict:
+    return {"seq": e.seq, "ts": e.ts, "kind": e.kind, "source": e.source, "agent_id": e.agent_id,
+            "task_id": e.task_id, "actor": e.actor, "action": e.action, "tool": e.tool,
+            "resource_uri": e.resource_uri, "resource_sensitivity": e.resource_sensitivity,
+            "resource_groups": e.resource_groups, "destination": e.destination, "bytes": e.bytes,
+            "decision": e.decision, "reasons": e.reasons, "snippet_redacted": e.snippet_redacted,
+            "server_name": e.server_name, "server_version": e.server_version, "detail": e.detail,
+            "hash": e.hash}
+
+
+@router.get("/tasks/{task_id}/timeline")
+def timeline(task_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """The hero screen: what the contract allowed versus what the agent actually touched."""
+    task = owned(db, Task, task_id, t)
+    events = db.execute(select(Event).where(Event.tenant_id == t.id, Event.task_id == task.id)
+                        .order_by(Event.seq)).scalars().all()
+    access = [e for e in events if e.kind == "access"]
+    summary: dict[str, int] = {}
+    for e in access:
+        summary[e.decision] = summary.get(e.decision, 0) + 1
+    approvals = db.execute(select(Approval).where(Approval.task_id == task.id)).scalars().all()
+    return {
+        "contract": task_out(task),
+        "summary": summary,
+        "in_scope": sorted({e.resource_uri for e in access
+                            if e.resource_uri and any(glob_match(e.resource_uri, p) for p in task.allowed_scopes)}),
+        "out_of_scope": sorted({e.resource_uri for e in access if "out_of_scope" in (e.reasons or [])}),
+        "events": [event_out(e) for e in events],
+        "approvals": [approval_out(a) for a in approvals],
+    }
+
+
+# ---------------------------------------------------------------- SDK decide + external events
+class DecideIn(BaseModel):
+    action: str = "read"
+    resource_uri: str
+    destination: str | None = None
+    task_id: str | None = None
+    tool: str | None = None
+
+
+@router.post("/decide")
+def decide(body: DecideIn, agent: Agent = Depends(agent_auth), db: Session = Depends(get_db)):
+    """The SDK asks before running a tool. The answer is logged exactly like a gateway call."""
+    tenant = db.get(Tenant, agent.tenant_id)
+    task, conf = eng.find_task(db, agent, body.task_id)
+    dest = eng.destination_of(body.destination)
+    d, res = eng.check(db, tenant, agent, task, body.action, body.resource_uri, dest)
+    approval = None
+    if d.action == "approve_required" and task is not None:
+        approval = eng.request_approval(db, tenant, agent, task, d, body.resource_uri)
+    eng.commit_effects(db, task, body.action, res, d)
+    ev = eng.record(db, tenant, agent, task, action=body.action, uri=body.resource_uri, decision=d.action,
+                    reasons=d.reasons, res=res, confidence=conf, severity=d.severity(res.sensitivity),
+                    source="sdk", tool=body.tool, destination=dest,
+                    detail={"approval_id": approval.id if approval else None})
+    return {"decision": d.action, "reasons": d.reasons, "task_id": task.id if task else None,
+            "resource_sensitivity": res.sensitivity, "resource_groups": res.groups,
+            "approval_id": approval.id if approval else None, "event_seq": ev.seq}
+
+
+class ExternalEvent(BaseModel):
+    agent_id: str
+    ts: datetime
+    action: str = "read"
+    resource_uri: str
+    source: str = "saas_log"
+    destination: str | None = None
+
+
+@router.post("/events")
+def ingest_events(events: list[ExternalEvent], t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Detect-only path: import accesses seen in a SaaS audit log (Drive, Slack, core banking).
+
+    These carry no task id, so we bind by agent + time window. An access with no
+    covering contract is post_task_access (a task existed before) or untracked_agent.
+    """
+    out = []
+    for ev in events:
+        agent = owned(db, Agent, ev.agent_id, t)
+        ts = ev.ts.astimezone(timezone.utc).replace(tzinfo=None) if ev.ts.tzinfo else ev.ts
+        task = db.execute(select(Task).where(
+            Task.agent_id == agent.id, Task.opened_at <= ts,
+            or_(Task.closed_at.is_(None), Task.closed_at >= ts), Task.expires_at >= ts)
+            .order_by(Task.opened_at.desc()).limit(1)).scalar_one_or_none()
+        if task is None:
+            task = db.execute(select(Task).where(Task.agent_id == agent.id, Task.opened_at <= ts)
+                              .order_by(Task.opened_at.desc()).limit(1)).scalar_one_or_none()
+        # Observed after the fact: judge with the clock at the time of the access, as if
+        # in enforce mode, but record "observed" because nothing could be blocked.
+        dest = eng.destination_of(ev.destination)
+        d, res = eng.check(db, t, agent, task, ev.action, ev.resource_uri, dest, now=ts)
+        if task is not None and task.closed_at is not None and ts > task.closed_at \
+                and "post_task_access" not in d.reasons:
+            d.reasons.insert(0, "post_task_access")
+        e = eng.record(db, t, agent, task, action=ev.action, uri=ev.resource_uri,
+                       decision="observed" if d.reasons else "allow", reasons=d.reasons, res=res,
+                       confidence=0.9, severity=d.severity(res.sensitivity), source=ev.source,
+                       destination=dest, detail={"observed_ts": audit.iso(ts)})
+        out.append({"seq": e.seq, "task_id": task.id if task else None, "reasons": d.reasons})
+    return out
+
+
+@router.get("/events")
+def list_events(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+                agent_id: str | None = None, limit: int = Query(100, le=1000)):
+    q = select(Event).where(Event.tenant_id == t.id).order_by(Event.seq.desc()).limit(limit)
+    if agent_id:
+        q = q.where(Event.agent_id == agent_id)
+    return [event_out(e) for e in db.execute(q).scalars()]
+
+
+# ---------------------------------------------------------------- alerts
+def alert_out(a: Alert) -> dict:
+    return {"id": a.id, "event_id": a.event_id, "detector": a.detector, "severity": a.severity, "score": a.score,
+            "status": a.status, "explanation": a.explanation, "created_at": audit.iso(a.created_at)}
+
+
+@router.get("/alerts")
+def list_alerts(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db), status: str | None = None):
+    q = select(Alert).where(Alert.tenant_id == t.id).order_by(Alert.created_at.desc())
+    if status:
+        q = q.where(Alert.status == status)
+    return [alert_out(a) for a in db.execute(q).scalars()]
+
+
+class AlertPatch(BaseModel):
+    status: str
+    by: str = "analyst"
+    note: str = ""
+
+    @field_validator("status")
+    @classmethod
+    def _st(cls, v):
+        if v not in ("open", "acknowledged", "resolved", "false_positive"):
+            raise ValueError("bad status")
+        return v
+
+
+@router.patch("/alerts/{alert_id}")
+def patch_alert(alert_id: str, body: AlertPatch, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    a = owned(db, Alert, alert_id, t)
+    a.status = body.status
+    db.commit()
+    eng.record_admin(db, t, body.by, "alert/update", {"alert_id": a.id, "status": body.status, "note": body.note})
+    return alert_out(a)
+
+
+# ---------------------------------------------------------------- approvals (wall crossings)
+def approval_out(a: Approval) -> dict:
+    return {"id": a.id, "task_id": a.task_id, "agent_id": a.agent_id, "groups": [a.group_a, a.group_b],
+            "resource_uri": a.resource_uri, "status": a.status, "decided_by": a.decided_by, "reason": a.reason,
+            "requested_at": audit.iso(a.requested_at),
+            "expires_at": audit.iso(a.expires_at) if a.expires_at else None}
+
+
+@router.get("/approvals")
+def list_approvals(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db), status: str | None = None):
+    q = select(Approval).where(Approval.tenant_id == t.id).order_by(Approval.requested_at.desc())
+    if status:
+        q = q.where(Approval.status == status)
+    return [approval_out(a) for a in db.execute(q).scalars()]
+
+
+class DecisionIn(BaseModel):
+    decided_by: str
+    reason: str = Field(min_length=3)
+    ttl_minutes: int = Field(60, ge=1, le=7 * 24 * 60)
+
+
+def _decide(approval_id: str, body: DecisionIn, status: str, t: Tenant, db: Session) -> dict:
+    a = owned(db, Approval, approval_id, t)
+    if a.status != "pending":
+        raise HTTPException(409, f"Approval already {a.status}")
+    a.status, a.decided_by, a.decided_at, a.reason = status, body.decided_by, utcnow(), body.reason
+    if status == "approved":
+        a.expires_at = utcnow() + timedelta(minutes=body.ttl_minutes)
+    db.commit()
+    eng.record_admin(db, t, body.decided_by, f"approval/{status}", approval_out(a), task_id=a.task_id,
+                     agent_id=a.agent_id)
+    return approval_out(a)
+
+
+@router.post("/approvals/{approval_id}/approve")
+def approve(approval_id: str, body: DecisionIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return _decide(approval_id, body, "approved", t, db)
+
+
+@router.post("/approvals/{approval_id}/deny")
+def deny(approval_id: str, body: DecisionIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return _decide(approval_id, body, "denied", t, db)
+
+
+# ---------------------------------------------------------------- audit + evidence
+@router.get("/audit/verify")
+def audit_verify(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return audit.verify(db, t.id)
+
+
+@router.get("/audit/head")
+def audit_head(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Publish this somewhere the DB admin cannot edit (email, separate bucket) as a checkpoint."""
+    return audit.head(db, t.id)
+
+
+@router.get("/assets")
+def list_assets(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return [{"kind": a.kind, "name": a.name, "version": a.version, "agent_id": a.agent_id,
+             "first_seen": audit.iso(a.first_seen), "last_seen": audit.iso(a.last_seen)}
+            for a in db.execute(select(Asset).where(Asset.tenant_id == t.id)).scalars()]
+
+
+@router.post("/admin/sweep")
+def run_sweep(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return sweep(db)
+
+
+@router.get("/reports/export")
+def export(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+           format: str = Query("json", pattern="^(json|csv|md)$"),
+           since: datetime | None = None, until: datetime | None = None):
+    """Evidence pack for an auditor: chain verification, walls, contracts, decisions, approvals."""
+    from .report import build_report
+    data = build_report(db, t, since, until)
+    if format == "json":
+        return data
+    if format == "csv":
+        buf = io.StringIO()
+        cols = ["seq", "ts", "kind", "source", "agent_id", "task_id", "actor", "action", "tool", "resource_uri",
+                "resource_sensitivity", "destination", "decision", "reasons", "hash"]
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for e in data["events"]:
+            w.writerow({**e, "reasons": ";".join(e["reasons"] or [])})
+        return PlainTextResponse(buf.getvalue(), media_type="text/csv",
+                                 headers={"Content-Disposition": "attachment; filename=scopeguard-evidence.csv"})
+    from .report import to_markdown
+    return PlainTextResponse(to_markdown(data), media_type="text/markdown")

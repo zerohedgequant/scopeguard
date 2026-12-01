@@ -1,0 +1,238 @@
+"""Database models.
+
+Design choice: SQLAlchemy 2.0 on SQLite by default. A self-hosted pilot at an NBFC
+is one container with one file on a volume, so there is nothing else to operate.
+Setting SCOPEGUARD_DB_URL to a postgresql:// URL moves the same models to
+Postgres when a customer needs it (row-level security, more write throughput).
+
+IDs are short prefixed strings ("agt_3f9a1c2b7d10") rather than integers so a
+log line or a support ticket says what kind of object it refers to.
+"""
+from __future__ import annotations
+
+import os
+import secrets
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    create_engine,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+
+
+def utcnow() -> datetime:
+    """Naive UTC timestamp. SQLite drops tz info, so we store naive UTC everywhere."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{secrets.token_hex(6)}"
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Tenant(Base):
+    __tablename__ = "tenants"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("ten"))
+    name: Mapped[str] = mapped_column(String)
+    # monitor: never block, only flag. enforce: block what the contract does not allow.
+    mode: Mapped[str] = mapped_column(String, default="monitor")
+    approvals_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    default_sensitivity: Mapped[str] = mapped_column(String, default="internal")
+    admin_key_hash: Mapped[str] = mapped_column(String, unique=True)
+    slack_webhook: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Agent(Base):
+    __tablename__ = "agents"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("agt"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    owner_email: Mapped[str] = mapped_column(String)
+    owner_group: Mapped[str | None] = mapped_column(String, nullable=True)
+    key_hash: Mapped[str] = mapped_column(String, unique=True)
+    upstream_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Maps MCP tool names to the resource they touch, e.g.
+    # {"get_kyc": {"action": "read", "uri": "loans://{loan_id}/kyc"}}
+    tool_map: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String, default="active")  # active | quarantined
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Task(Base):
+    """The Task Contract: purpose, scopes, ceiling, destinations, budget, expiry."""
+
+    __tablename__ = "tasks"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("tsk"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("agents.id"), index=True)
+    requested_by: Mapped[str] = mapped_column(String)
+    purpose: Mapped[str] = mapped_column(Text)
+    allowed_scopes: Mapped[list] = mapped_column(JSON, default=list)
+    sensitivity_ceiling: Mapped[str] = mapped_column(String, default="internal")
+    allowed_destinations: Mapped[list] = mapped_column(JSON, default=list)
+    max_reads: Mapped[int] = mapped_column(Integer, default=100)
+    broad_scope_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reads_so_far: Mapped[int] = mapped_column(Integer, default=0)
+    # Taint set: groups whose data this task has already read. Only grows.
+    touched_groups: Mapped[list] = mapped_column(JSON, default=list)
+    # Highest sensitivity read so far; used to stop exfiltration after a sensitive read.
+    max_sensitivity_read: Mapped[str] = mapped_column(String, default="public")
+    status: Mapped[str] = mapped_column(String, default="open")  # open | closed
+    opened_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    close_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class ResourceRule(Base):
+    """Layer-1 classification: path rules set by the customer.
+
+    Example: pattern "colending://bank-x/**" -> sensitivity confidential,
+    groups ["colending-bank-x"].
+    """
+
+    __tablename__ = "resource_rules"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("rr"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    pattern: Mapped[str] = mapped_column(String)
+    sensitivity: Mapped[str | None] = mapped_column(String, nullable=True)
+    groups: Mapped[list] = mapped_column(JSON, default=list)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class ResourceTag(Base):
+    """Cache of what content classification learned about a resource.
+
+    We store tags, a content hash and a redacted snippet. Never raw content.
+    """
+
+    __tablename__ = "resource_tags"
+    __table_args__ = (UniqueConstraint("tenant_id", "uri"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    uri: Mapped[str] = mapped_column(String)
+    sensitivity: Mapped[str] = mapped_column(String)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    content_hash: Mapped[str | None] = mapped_column(String, nullable=True)
+    classified_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Barrier(Base):
+    """An information barrier: a pair of groups whose data must not mix."""
+
+    __tablename__ = "barriers"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("bar"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    group_a: Mapped[str] = mapped_column(String)
+    group_b: Mapped[str] = mapped_column(String)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Approval(Base):
+    """A wall-crossing request and, once decided, the compliance decision."""
+
+    __tablename__ = "approvals"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("apr"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    task_id: Mapped[str] = mapped_column(ForeignKey("tasks.id"), index=True)
+    agent_id: Mapped[str] = mapped_column(String)
+    group_a: Mapped[str] = mapped_column(String)
+    group_b: Mapped[str] = mapped_column(String)
+    resource_uri: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String, default="pending")  # pending | approved | denied
+    requested_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class Event(Base):
+    """One entry in the tenant's hash-chained audit log.
+
+    kind="access" is an agent touching data; kind="admin" is a human action
+    (task opened, wall approved, mode changed). Both live in the same chain so
+    an auditor sees decisions and the accesses they allowed in one sequence.
+    """
+
+    __tablename__ = "events"
+    __table_args__ = (UniqueConstraint("tenant_id", "seq"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    seq: Mapped[int] = mapped_column(Integer)
+    ts: Mapped[str] = mapped_column(String)  # ISO-8601 string so hashing round-trips exactly
+    kind: Mapped[str] = mapped_column(String, default="access")
+    source: Mapped[str] = mapped_column(String, default="mcp_gateway")
+    agent_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    task_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    actor: Mapped[str | None] = mapped_column(String, nullable=True)
+    action: Mapped[str] = mapped_column(String)
+    tool: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_uri: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_sensitivity: Mapped[str | None] = mapped_column(String, nullable=True)
+    resource_groups: Mapped[list] = mapped_column(JSON, default=list)
+    destination: Mapped[str | None] = mapped_column(String, nullable=True)
+    bytes: Mapped[int] = mapped_column(Integer, default=0)
+    decision: Mapped[str] = mapped_column(String)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)
+    snippet_redacted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    server_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    server_version: Mapped[str | None] = mapped_column(String, nullable=True)
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    prev_hash: Mapped[str] = mapped_column(String)
+    hash: Mapped[str] = mapped_column(String)
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("alr"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("events.id"))
+    detector: Mapped[str] = mapped_column(String)
+    severity: Mapped[str] = mapped_column(String)
+    score: Mapped[float] = mapped_column()
+    status: Mapped[str] = mapped_column(String, default="open")  # open | acknowledged | resolved | false_positive
+    dedupe_key: Mapped[str] = mapped_column(String, index=True)
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Asset(Base):
+    """Tool servers and clients seen in MCP initialize handshakes (inventory for later patch-lag work)."""
+
+    __tablename__ = "assets"
+    __table_args__ = (UniqueConstraint("tenant_id", "kind", "name", "version"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("ast"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    kind: Mapped[str] = mapped_column(String)  # mcp_server | mcp_client
+    name: Mapped[str] = mapped_column(String)
+    version: Mapped[str] = mapped_column(String)
+    agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+def make_engine(url: str | None = None):
+    url = url or os.environ.get("SCOPEGUARD_DB_URL", "sqlite:///./scopeguard.db")
+    kwargs = {}
+    if url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
+    engine = create_engine(url, **kwargs)
+    Base.metadata.create_all(engine)
+    return engine
+
+
+def make_sessionmaker(engine):
+    return sessionmaker(bind=engine, expire_on_commit=False)

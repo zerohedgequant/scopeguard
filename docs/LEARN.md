@@ -1,0 +1,117 @@
+# Learn ScopeGuard by doing
+
+Each section has the idea, a concrete example and exercises. The answers are at the bottom, so try the exercises first.
+
+---
+
+## 1. The Task Contract: "can" vs "should"
+
+A support agent's API key can read every loan. For ticket TCK-88 about loan LN-1042, it *should* read:
+
+```
+tickets://TCK-88
+loans://LN-1042/**
+```
+
+and nothing else, for 30 minutes, at most `confidential` data. Think of it like a hotel key card: one room, until checkout, with every door it opens logged.
+
+**Another way to see it.** A Task Contract is a *mandate*, the way a bank mandate limits what a power-of-attorney holder may do with an account. IAM is the power of attorney, and the contract is the mandate letter.
+
+**Exercises**
+1. Scope `loans://LN-1042/*`. Which of these match? (a) `loans://LN-1042/kyc` (b) `loans://LN-1042/kyc/2024` (c) `loans://LN-10420/kyc`
+2. Why does `loans://LN-1042/**` not match `loans://LN-10420/kyc`, even though `LN-10420` starts with `LN-1042`?
+
+---
+
+## 2. Checksums: why 12 digits is not an Aadhaar
+
+Aadhaar's 12th digit is a **Verhoeff** check digit, and a card's last digit is a **Luhn** check digit. A random 12-digit number passes Verhoeff about 1 time in 10.
+
+Concrete example: a lender's export has 10,000 twelve-digit loan account numbers. A regex alone flags all 10,000 as Aadhaar. With Verhoeff, about 1,000 are still flagged by chance, and every real Aadhaar is still caught. That is 90% fewer false alarms at zero cost.
+
+Luhn by hand on `79927398713`: from the right, double every second digit (1→2, 8→16→7, 3→6, 2→4, 9→18→9). Then add all digits: 3+2+7+7+9+6+9+4+7+9+7 = 70. 70 mod 10 = 0, so it is valid.
+
+**Exercises**
+3. Is `4111 1111 1111 1112` Luhn-valid? Work it by hand, then check with `python -c "from scopeguard.classify import luhn_valid; print(luhn_valid('4111111111111112'))"`.
+4. Verhoeff catches every single-digit error *and* every swap of two adjacent digits. Luhn catches single-digit errors but misses one adjacent swap. Which one? (Hint: 0 and 9.)
+
+---
+
+## 3. The hash chain
+
+```
+h1 = SHA256(GENESIS + entry1)
+h2 = SHA256(h1 + entry2)
+h3 = SHA256(h2 + entry3)
+```
+
+Change entry 2 and recomputing gives h2' ≠ h2, so verify fails at #2. An insider could recompute h2', h3' and so on to the end. That is why you **publish the head**: if the head you emailed to the CCO last night was `af2c…` and the DB now ends in `9b1e…`, history was rewritten.
+
+**Another way to see it.** It works like a bound, page-numbered register in a bank branch, the kind auditors like because you can't remove a page without it showing. Publishing the head is like the auditor initialling the last line each month.
+
+**Exercises**
+5. Run `pytest tests/test_audit.py -q`, then read the test. Which tampering does it catch: editing a field, deleting an entry, or both?
+6. An attacker deletes only the **last** entry. Does `verify` catch it? What would?
+7. Why do we hash `canonical_json` (sorted keys, no spaces) and not `json.dumps(entry)`?
+
+---
+
+## 4. Information barriers and the taint set
+
+The wall is `nbfc-own-book` ⟷ `colending-bank-x`. The collections agent has a broad scope covering both systems.
+
+| Step | Read | Taint set after | Result |
+|---|---|---|---|
+| 1 | `loans://LN-1100/record` (own-book) | {nbfc-own-book} | allow |
+| 2 | `colending://bank-x/book` (bank-x) | would be {own-book, bank-x} | **approval required** |
+
+Scope alone would allow step 2. The wall catches it because *one agent session would now hold both sides*. The taint set only grows, because an LLM's context window can't "forget" what it read earlier in the task.
+
+**Exercises**
+8. Reverse the order: the agent reads bank-x first, then own-book. What happens at each step?
+9. The agent's owner group is `colending-bank-x` and it reads an own-book loan as its first access. Which check fires: `owner_vs_resource` or `taint_mix`?
+10. Compliance approves the crossing for 30 minutes. At minute 31 the agent reads bank-x again. What happens and why? (Look at `approved_crossings` in `engine.py`.)
+
+---
+
+## 5. Monitor before enforce
+
+In a pilot, ScopeGuard runs in `monitor`: nothing is blocked, and everything wrong is flagged. You tighten scopes on real data, then switch to `enforce`. This is the same idea as a paper-trading period before going live, where you measure the strategy's errors before they cost money.
+
+**Exercise**
+11. Run `python demo/run_demo.py --monitor`. Which lines changed from BLOCK to ALLOW? Is the audit chain any different in what it records?
+
+---
+
+## 6. Risk scoring
+
+`risk = severity × sensitivity × confidence`, and an alert fires if risk ≥ 4.
+
+**Exercises**
+12. An out-of-scope read (medium = 2) of an internal file (1) with an inferred task (0.6) gives what risk? Does it alert?
+13. The same read on a restricted KYC file, with an explicit task id. Note that out_of_scope becomes "high" when the data is above internal.
+
+---
+
+## Build exercises (real code changes)
+
+- **A.** Add an `ifsc`-only rule: content that holds only IFSC codes should stay `internal`. Write the test first.
+- **B.** Add `GET /v1/agents/{id}/inventory` returning the assets seen for that agent.
+- **C.** Add a `canary` rule tag. Any access to a resource tagged `canary` is a critical alert whatever the mode (blueprint 4.7).
+
+---
+
+## Answers
+
+1. (a) yes, (b) no (`*` stays in one segment), (c) no.
+2. The `/` after `LN-1042` is literal in the pattern, so `LN-10420/` doesn't match `LN-1042/`.
+3. No. The sum is 31, and 31 mod 10 ≠ 0. (`4111 1111 1111 1111` is the valid test card.)
+4. Luhn misses swapping `09` ↔ `90`.
+5. Both: the edited field breaks the hash, and the deleted entry breaks the sequence and prev_hash link.
+6. No, the remaining chain is still internally consistent. A published head checkpoint catches it.
+7. `{"a":1,"b":2}` and `{"b":2,"a":1}` are the same data but different bytes, so an innocent re-serialisation would look like tampering.
+8. Step 1 allows and the taint becomes {bank-x}. Step 2 is held for approval (taint_mix).
+9. `owner_vs_resource`: the owner group is behind the wall from the resource's group.
+10. Approval required again, because approvals carry `expires_at` and expired ones are ignored.
+12. 2 × 1 × 0.6 = 1.2, so no instant alert (digest material).
+13. 4 × 3 × 1.0 = 12, so it alerts.

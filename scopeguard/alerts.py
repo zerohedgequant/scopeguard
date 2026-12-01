@@ -1,0 +1,95 @@
+"""Turn risky events into alerts without drowning the compliance team.
+
+    risk = severity_weight * sensitivity_weight * binding_confidence     (blueprint 4.8)
+
+Worked example: an agent with an explicit task id reads a restricted KYC file
+out of scope -> high (4) * restricted (3) * explicit (1.0) = 12 -> alert.
+The same agent reads an internal meeting note slightly out of scope, task
+inferred -> medium (2) * internal (1) * inferred (0.6) = 1.2 -> daily digest only.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import urllib.request
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .db import Alert, Event, Tenant, utcnow
+
+log = logging.getLogger("scopeguard.alerts")
+
+SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 4, "critical": 6}
+SENSITIVITY_WEIGHT = {"public": 0.5, "internal": 1, "confidential": 2, "restricted": 3}
+ALERT_THRESHOLD = 4
+ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access"}
+DEDUPE_WINDOW = timedelta(minutes=15)
+
+EXPLAIN = {
+    "untracked_agent": "The agent acted with no open Task Contract, so nobody declared why it needed this data.",
+    "post_task_access": "The agent touched data after its task was closed or expired. Typical causes: a scheduled job or agent memory still running.",
+    "suspicious_uri": "The requested path contains '..' or similar traversal, which is a common exploit shape.",
+    "out_of_scope": "The resource is outside the scopes declared in the Task Contract. If the agent recently read untrusted text, suspect prompt injection.",
+    "sensitivity_exceeded": "The data is more sensitive than the ceiling declared for this task.",
+    "external_destination": "The agent tried to send data to a destination that is not on the task's allowlist.",
+    "volume_exceeded": "The agent exceeded the read budget for this task. Bulk pulls are a classic exfiltration pattern.",
+    "wall_crossing": "This access would cross an information barrier between two groups.",
+    "quarantined": "The agent is quarantined; every call is denied until a human clears it.",
+    "crossing_denied": "Compliance already denied this crossing for this task.",
+    "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
+}
+
+
+def prefix(uri: str | None) -> str:
+    if not uri:
+        return "-"
+    scheme, _, path = uri.partition("://")
+    return f"{scheme}://{path.split('/')[0]}"
+
+
+def explain(event: Event) -> str:
+    parts = [f"Agent {event.agent_id} -> {event.action} {event.resource_uri or ''} was {event.decision.upper()}."]
+    parts += [EXPLAIN.get(r, r) for r in event.reasons]
+    return " ".join(parts)
+
+
+def maybe_alert(db: Session, tenant: Tenant, event: Event, severity: str, confidence: float) -> Alert | None:
+    if not event.reasons:
+        return None
+    detector = max(event.reasons, key=lambda r: SEVERITY_WEIGHT[_sev(r)])
+    score = SEVERITY_WEIGHT[severity] * SENSITIVITY_WEIGHT.get(event.resource_sensitivity or "internal", 1) * confidence
+    if score < ALERT_THRESHOLD and not (set(event.reasons) & ALWAYS_ALERT):
+        return None
+    # Dedupe: one alert per (tenant, agent, resource prefix, detector) per 15 minutes.
+    key = f"{tenant.id}|{event.agent_id}|{prefix(event.resource_uri)}|{detector}"
+    recent = db.execute(
+        select(Alert).where(Alert.dedupe_key == key, Alert.created_at >= utcnow() - DEDUPE_WINDOW).limit(1)
+    ).scalar_one_or_none()
+    if recent:
+        return None
+    alert = Alert(tenant_id=tenant.id, event_id=event.id, detector=detector, severity=severity,
+                  score=round(score, 2), dedupe_key=key, explanation=explain(event))
+    db.add(alert)
+    db.commit()
+    notify(tenant, alert, event)
+    return alert
+
+
+def _sev(reason: str) -> str:
+    from .policy import SEVERITY
+    return SEVERITY.get(reason, "high" if reason == "response_withheld" else "medium")
+
+
+def notify(tenant: Tenant, alert: Alert, event: Event, extra: str = "") -> None:
+    text = f":rotating_light: *ScopeGuard {alert.severity.upper()}* `{alert.detector}`\n{alert.explanation}{extra}"
+    log.warning("ALERT %s %s %s", alert.severity, alert.detector, alert.explanation)
+    if not tenant.slack_webhook:
+        return
+    try:
+        req = urllib.request.Request(tenant.slack_webhook, data=json.dumps({"text": text}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=5)
+    except Exception as exc:  # alerting must never break the request path
+        log.error("slack notify failed: %s", exc)
