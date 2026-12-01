@@ -9,10 +9,21 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from demo.mock_lender_mcp import TOOL_MAP, app as mock_app  # noqa: E402
+from demo.mock_llm import app as mock_llm  # noqa: E402
 from scopeguard.api import create_tenant_record  # noqa: E402
 from scopeguard.app import create_app  # noqa: E402
 
 UPSTREAM = "http://localhost:9100/mcp"
+
+
+class HostRouter(httpx.AsyncBaseTransport):
+    """Send each upstream request to an in-process ASGI app chosen by host name."""
+
+    def __init__(self, routes):
+        self.routes = {h: httpx.ASGITransport(app=a) for h, a in routes.items()}
+
+    async def handle_async_request(self, request):
+        return await self.routes[request.url.host].handle_async_request(request)
 
 
 class Env:
@@ -62,9 +73,13 @@ class Env:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOPEGUARD_OPENAI_BASE_URL", "http://fake-llm/v1")
+    monkeypatch.setenv("SCOPEGUARD_ANTHROPIC_BASE_URL", "http://fake-llm")
+    monkeypatch.setenv("SCOPEGUARD_OPENAI_API_KEY", "sk-provider-openai")
+    monkeypatch.setenv("SCOPEGUARD_ANTHROPIC_API_KEY", "sk-provider-anthropic")
     app = create_app(f"sqlite:///{tmp_path}/t.db", sweep_seconds=0,
-                     transport=httpx.ASGITransport(app=mock_app))
+                     transport=HostRouter({"localhost": mock_app, "fake-llm": mock_llm}))
     with TestClient(app) as client:
         with app.state.Session() as db:
             rec = create_tenant_record(db, "Test NBFC", "enforce")

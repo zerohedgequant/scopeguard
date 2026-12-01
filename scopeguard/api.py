@@ -85,6 +85,7 @@ class TenantPatch(BaseModel):
     approvals_enabled: bool | None = None
     default_sensitivity: str | None = None
     slack_webhook: str | None = None
+    llm_mode: str | None = None
     changed_by: str = "admin"
 
     @field_validator("mode")
@@ -94,11 +95,19 @@ class TenantPatch(BaseModel):
             raise ValueError("mode must be monitor or enforce")
         return v
 
+    @field_validator("llm_mode")
+    @classmethod
+    def _llm_mode(cls, v):
+        if v is not None and v not in ("tokenize", "mask", "off"):
+            raise ValueError("llm_mode must be tokenize, mask or off")
+        return v
+
 
 @router.get("/tenant")
 def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
-            "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook)}
+            "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
+            "llm_mode": t.llm_mode}
 
 
 @router.patch("/tenant")
@@ -550,3 +559,31 @@ def export(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
                                  headers={"Content-Disposition": "attachment; filename=scopeguard-evidence.csv"})
     from .report import to_markdown
     return PlainTextResponse(to_markdown(data), media_type="text/markdown")
+
+
+# ---------------------------------------------------------------- shadow AI scan
+class ShadowScanIn(BaseModel):
+    google: str | None = None     # raw export text (tokens JSON or GAM CSV)
+    microsoft: str | None = None  # raw export text (Graph JSON)
+    anonymize: bool = True
+    org: str = "Your organisation"
+    requested_by: str = "admin"
+
+
+@router.post("/shadow-ai/scan")
+def shadow_scan(body: ShadowScanIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+                format: str = Query("json", pattern="^(json|html)$")):
+    """Run the scan for a tenant and record a summary (not the user list) in the audit chain."""
+    from fastapi.responses import HTMLResponse
+
+    from . import shadow_ai as sa
+    grants = (sa.parse_google(body.google) if body.google else []) + \
+             (sa.parse_microsoft(body.microsoft) if body.microsoft else [])
+    if not grants:
+        raise HTTPException(400, "Provide a google and/or microsoft export")
+    result = sa.scan(grants)
+    if body.anonymize:
+        result = sa.anonymize(result, secrets.token_hex(8))
+    eng.record_admin(db, t, body.requested_by, "shadow_ai/scan",
+                     {"summary": result["summary"], "apps": [f["app"] for f in result["findings"]]})
+    return HTMLResponse(sa.to_html(result, body.org)) if format == "html" else result

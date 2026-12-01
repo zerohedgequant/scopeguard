@@ -87,6 +87,10 @@ IFSC_RE = re.compile(r"\b[A-Z]{4}0[A-Z0-9]{6}\b")
 EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 UPI_RE = re.compile(r"\b[\w.-]{2,64}@(?:ok)?[a-z]{2,20}\b(?!\.)")
 PHONE_RE = re.compile(r"(?<!\d)(?:\+91[ -]?)?[6-9]\d{9}(?!\d)")
+# Bank/loan account numbers have no checksum, so we need context: digits only
+# count when a keyword like "a/c" or "account no" sits right before them.
+# "Account no. 50100234567812" -> account. "Invoice 50100234567812" -> not.
+ACCOUNT_RE = re.compile(r"(?i)\b(?:a/c|acct|account)(?:\s*(?:no\.?|number|#))?\s*[:.#-]?\s*(\d{9,18})(?!\d)")
 SECRET_RES = [
     re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
@@ -104,6 +108,7 @@ DETECTOR_LEVEL = {
     "upi": "confidential",
     "email": "confidential",
     "phone": "confidential",
+    "account": "confidential",
     "ifsc": "internal",
 }
 
@@ -142,6 +147,8 @@ def find_pii(text: str) -> list[Finding]:
     for m in AADHAAR_RE.finditer(text):
         if verhoeff_valid("".join(m.groups())):
             add("aadhaar", m.start(), m.end())
+    for m in ACCOUNT_RE.finditer(text):
+        add("account", m.start(1), m.end(1))
     for m in CARD_RE.finditer(text):
         digits = re.sub(r"\D", "", m.group())
         if 13 <= len(digits) <= 19 and luhn_valid(digits):
@@ -226,3 +233,53 @@ def glob_to_regex(pattern: str) -> re.Pattern:
 
 def glob_match(uri: str, pattern: str) -> bool:
     return bool(glob_to_regex(pattern).match(uri))
+
+
+# ---------------------------------------------------------------- reversible tokenization
+PLACEHOLDER_RE = re.compile(r"<([A-Z]+)_(\d+)>")
+
+
+class Vault:
+    """Per-request map between real values and placeholders, kept only in memory.
+
+    The same value always gets the same placeholder within one request, so the
+    model can still reason ("<PAN_1> appears in both statements") without ever
+    seeing the value. After the reply comes back, restore() swaps them back.
+    """
+
+    def __init__(self, min_level: str = "confidential"):
+        # IFSC codes ("internal") identify a bank branch, not a person, and help
+        # the model; only confidential-and-above values are swapped out.
+        self.min_level = min_level
+        self.by_value: dict[str, str] = {}
+        self.by_token: dict[str, str] = {}
+        self.counts: dict[str, int] = {}
+
+    def token_for(self, kind: str, value: str) -> str:
+        norm = re.sub(r"[\s-]", "", value) if kind in ("aadhaar", "card", "phone") else value
+        key = f"{kind}:{norm}"
+        tok = self.by_value.get(key)
+        if tok is None:
+            n = sum(1 for k in self.by_value if k.startswith(kind + ":")) + 1
+            tok = f"<{kind.upper()}_{n}>"
+            self.by_value[key] = tok
+            self.by_token[tok] = value
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        return tok
+
+    def tokenize(self, text: str) -> str:
+        findings = [f for f in find_pii(text) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
+        if not findings:
+            return text
+        out, pos = [], 0
+        for f in findings:
+            out.append(text[pos:f.start])
+            out.append(self.token_for(f.kind, text[f.start:f.end]))
+            pos = f.end
+        out.append(text[pos:])
+        return "".join(out)
+
+    def restore(self, text: str) -> str:
+        if not self.by_token:
+            return text
+        return PLACEHOLDER_RE.sub(lambda m: self.by_token.get(m.group(0), m.group(0)), text)

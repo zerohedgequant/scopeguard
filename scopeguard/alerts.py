@@ -37,6 +37,8 @@ EXPLAIN = {
     "volume_exceeded": "The agent exceeded the read budget for this task. Bulk pulls are a classic exfiltration pattern.",
     "wall_crossing": "This access would cross an information barrier between two groups.",
     "quarantined": "The agent is quarantined; every call is denied until a human clears it.",
+    "pii_redacted": "Personal data in a prompt was replaced with placeholders before it reached the model.",
+    "pii_sent": "Personal data was sent to a model provider unredacted (LLM proxy mode is off).",
     "crossing_denied": "Compliance already denied this crossing for this task.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
 }
