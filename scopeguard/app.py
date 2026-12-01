@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 from .api import router as api_router
+from .api import slack_router
 from .db import make_engine, make_sessionmaker
 from .gateway import router as gw_router
 from .llm_proxy import router as llm_router
@@ -52,6 +53,7 @@ def create_app(db_url: str | None = None, sweep_seconds: float | None = None,
     app.include_router(api_router)
     app.include_router(gw_router)
     app.include_router(llm_router)
+    app.include_router(slack_router)
 
     @app.get("/health")
     def health():

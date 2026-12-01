@@ -50,10 +50,20 @@ An IFSC names a bank branch, not a person, and the model needs it ("HDFC salary 
 ## 16. Shadow AI scan runs offline on exports
 No OAuth app of ours asks for admin consent. That would be a hard ask for a first contact and a trust problem for a security vendor. The admin exports grants with tools they already trust (GAM, Graph PowerShell) and runs the scan locally. `--anonymize` hashes user emails so the report can be shared with us or an audit partner without personal data.
 
+## 17. Names: rules plus Presidio, only on the LLM path
+Name detection runs when the LLM proxy tokenizes a prompt. It does not run in access-time classification, because "Dear Priya" should not make a meeting note confidential. Context rules (labels, honorifics) need no extra install and suit Indian lending text. Presidio adds statistical NER when installed. Neither catches every name, which is why it is a second net behind scopes.
+
+## 18. Roles as one readable table
+`PERMISSIONS` in `api.py` is the single source of truth: first match wins, and anything unlisted is admin-only. An analyst can quarantine an agent (stop the bleeding) but cannot release it. Compliance owns walls, rules and approvals. Auditors can only read and verify. The audit log keeps both the name a caller *claims* (`decided_by`) and the key that *made* the call (`via_key`).
+
+## 19. Slack buttons verified by signature, not by network
+The `/slack/actions` endpoint must be reachable from Slack, so anyone can reach it. It trusts a click only if the HMAC signature matches the tenant's signing secret and the timestamp is under 5 minutes old, which stops replays.
+
+## 20. Additive auto-migration instead of Alembic (for now)
+Every schema change so far adds a column. On startup, missing columns are added with their defaults. Renames or drops will need Alembic.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.
-- Slack alerts are a plain webhook message. Interactive approve and deny buttons need a public callback URL.
-- Admin auth is a single tenant admin key. RBAC (admin, compliance, analyst) and SSO come next.
-- There are no DB migrations yet (new columns such as `tenants.llm_mode` need a fresh DB). Add Alembic before the first pilot.
+- SSO for the dashboard (OIDC) is not built. Role keys cover API access.
 - The LLM proxy covers chat completions and messages only (no embeddings, Responses API or files). Tool-call argument streams (`input_json_delta`) are not restored mid-stream.

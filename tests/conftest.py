@@ -72,6 +72,16 @@ class Env:
         return self.mcp(agent_key, "tools/call", {"name": tool, "arguments": args}, task_id)
 
 
+@pytest.fixture(autouse=True)
+def _rules_only_ner(monkeypatch):
+    """Tests use the deterministic rule-based name detector; Presidio has its own test."""
+    from scopeguard import ner
+    monkeypatch.setenv("SCOPEGUARD_NER", "rules")
+    ner._presidio.cache_clear()
+    yield
+    ner._presidio.cache_clear()
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("SCOPEGUARD_OPENAI_BASE_URL", "http://fake-llm/v1")

@@ -7,7 +7,7 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import or_, select
@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from . import audit
 from . import engine as eng
 from .classify import LEVELS, glob_match
-from .db import Agent, Alert, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
+from .db import Agent, Alert, ApiKey, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 from .gateway import get_db, upstream_allowed
 from .policy import pair
 from .sweeper import sweep
@@ -24,13 +24,53 @@ from .sweeper import sweep
 router = APIRouter(prefix="/v1")
 
 
-# ---------------------------------------------------------------- auth
-def admin_tenant(authorization: str | None = Header(None), db: Session = Depends(get_db)) -> Tenant:
+# ---------------------------------------------------------------- auth + roles
+ROLES = ("admin", "compliance", "analyst", "auditor")
+ALL = set(ROLES)
+# First match wins: (HTTP method, route path prefix, roles allowed). Anything unlisted is admin-only.
+# Read this table to know exactly who can do what.
+PERMISSIONS = [
+    ("GET", "/v1/keys", {"admin"}),
+    ("GET", "/v1/", ALL),
+    ("POST", "/v1/approvals/", {"admin", "compliance"}),
+    ("POST", "/v1/barriers", {"admin", "compliance"}),
+    ("POST", "/v1/rules", {"admin", "compliance"}),
+    ("POST", "/v1/restricted-list", {"admin", "compliance"}),
+    ("PATCH", "/v1/alerts/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/agents/{agent_id}/quarantine", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/agents/{agent_id}/release", {"admin", "compliance"}),
+    ("POST", "/v1/shadow-ai/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/rag/filter", {"admin", "compliance", "analyst"}),
+]
+
+
+def allowed_roles(method: str, path: str) -> set[str]:
+    for m, prefix, roles in PERMISSIONS:
+        if m == method and path.startswith(prefix):
+            return roles
+    return {"admin"}
+
+
+def admin_tenant(request: Request, authorization: str | None = Header(None),
+                 db: Session = Depends(get_db)) -> Tenant:
+    """Authenticate a tenant key (bootstrap admin key or a named role key) and check its role."""
     if not authorization or not authorization.lower().startswith("bearer "):
-        raise HTTPException(401, "Missing admin key")
-    t = eng.tenant_by_admin_key(db, authorization[7:])
+        raise HTTPException(401, "Missing API key")
+    key = authorization[7:]
+    t = eng.tenant_by_admin_key(db, key)
+    role, name = "admin", "bootstrap-admin"
     if t is None:
-        raise HTTPException(401, "Invalid admin key")
+        k = db.execute(select(ApiKey).where(ApiKey.key_hash == eng.hash_key(key),
+                                            ApiKey.revoked_at.is_(None))).scalar_one_or_none()
+        if k is None:
+            raise HTTPException(401, "Invalid API key")
+        t, role, name = db.get(Tenant, k.tenant_id), k.role, f"{k.name} ({k.role})"
+    route = request.scope.get("route")
+    path = getattr(route, "path", request.url.path)
+    if role not in allowed_roles(request.method, path):
+        raise HTTPException(403, f"Role '{role}' may not {request.method} {path}")
+    request.state.role = role
+    db.info["via_key"] = name
     return t
 
 
@@ -85,6 +125,7 @@ class TenantPatch(BaseModel):
     approvals_enabled: bool | None = None
     default_sensitivity: str | None = None
     slack_webhook: str | None = None
+    slack_signing_secret: str | None = None
     llm_mode: str | None = None
     changed_by: str = "admin"
 
@@ -117,7 +158,9 @@ def patch_tenant(body: TenantPatch, t: Tenant = Depends(admin_tenant), db: Sessi
     for k, v in changes.items():
         setattr(t, k, v)
     db.commit()
-    changes.pop("slack_webhook", None) and changes.update(slack_webhook="(set)")
+    for secret in ("slack_webhook", "slack_signing_secret"):
+        if changes.pop(secret, None):
+            changes[secret] = "(set)"
     eng.record_admin(db, t, body.changed_by, "tenant/update", changes)
     return get_tenant(t)
 
@@ -493,6 +536,10 @@ class DecisionIn(BaseModel):
 
 def _decide(approval_id: str, body: DecisionIn, status: str, t: Tenant, db: Session) -> dict:
     a = owned(db, Approval, approval_id, t)
+    return decide_approval(db, t, a, status, body)
+
+
+def decide_approval(db: Session, t: Tenant, a: Approval, status: str, body: DecisionIn) -> dict:
     if a.status != "pending":
         raise HTTPException(409, f"Approval already {a.status}")
     a.status, a.decided_by, a.decided_at, a.reason = status, body.decided_by, utcnow(), body.reason
@@ -587,3 +634,94 @@ def shadow_scan(body: ShadowScanIn, t: Tenant = Depends(admin_tenant), db: Sessi
     eng.record_admin(db, t, body.requested_by, "shadow_ai/scan",
                      {"summary": result["summary"], "apps": [f["app"] for f in result["findings"]]})
     return HTMLResponse(sa.to_html(result, body.org)) if format == "html" else result
+
+
+# ---------------------------------------------------------------- role keys
+class KeyIn(BaseModel):
+    name: str = Field(min_length=2)
+    role: str
+
+    @field_validator("role")
+    @classmethod
+    def _role(cls, v):
+        if v not in ROLES:
+            raise ValueError(f"role must be one of {ROLES}")
+        return v
+
+
+@router.post("/keys")
+def create_key(body: KeyIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    key = eng.new_key(body.role)
+    k = ApiKey(tenant_id=t.id, name=body.name, role=body.role, key_hash=eng.hash_key(key),
+               created_by=db.info.get("via_key", "admin"))
+    db.add(k)
+    db.commit()
+    eng.record_admin(db, t, k.created_by, "key/create", {"key_id": k.id, "name": k.name, "role": k.role})
+    return {"id": k.id, "name": k.name, "role": k.role, "key": key, "note": "Store the key now; it is not shown again."}
+
+
+@router.get("/keys")
+def list_keys(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    return [{"id": k.id, "name": k.name, "role": k.role, "created_by": k.created_by,
+             "created_at": audit.iso(k.created_at), "revoked": k.revoked_at is not None}
+            for k in db.execute(select(ApiKey).where(ApiKey.tenant_id == t.id)).scalars()]
+
+
+@router.delete("/keys/{key_id}")
+def revoke_key(key_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    k = owned(db, ApiKey, key_id, t)
+    if k.revoked_at is None:
+        k.revoked_at = utcnow()
+        db.commit()
+        eng.record_admin(db, t, db.info.get("via_key", "admin"), "key/revoke", {"key_id": k.id, "name": k.name})
+    return {"id": k.id, "revoked": True}
+
+
+# ---------------------------------------------------------------- Slack buttons
+slack_router = APIRouter()
+
+
+@slack_router.post("/slack/actions")
+async def slack_actions(request: Request, db: Session = Depends(get_db)):
+    """Slack interactivity endpoint for the Approve / Deny buttons.
+
+    Security: Slack signs every request with the app's signing secret:
+        v0= HMAC_SHA256(secret, "v0:" + timestamp + ":" + raw_body)
+    We find the approval named in the button, take its tenant's secret, check the
+    signature in constant time and reject requests older than 5 minutes (replay).
+    Only then do we act. Anyone can POST here; only Slack can sign.
+    """
+    import hashlib
+    import hmac
+    import json as _json
+    import time
+    from urllib.parse import parse_qs
+
+    raw = await request.body()
+    ts = request.headers.get("x-slack-request-timestamp", "0")
+    sig = request.headers.get("x-slack-signature", "")
+    if not ts.isdigit() or abs(time.time() - int(ts)) > 300:
+        raise HTTPException(401, "stale or missing timestamp")
+    try:
+        payload = _json.loads(parse_qs(raw.decode())["payload"][0])
+        action = payload["actions"][0]
+        approval = db.get(Approval, action["value"])
+    except Exception:
+        raise HTTPException(400, "bad payload")
+    t = db.get(Tenant, approval.tenant_id) if approval else None
+    if not t or not t.slack_signing_secret:
+        raise HTTPException(401, "unknown approval or Slack not configured")
+    expected = "v0=" + hmac.new(t.slack_signing_secret.encode(), f"v0:{ts}:".encode() + raw,
+                                hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        raise HTTPException(401, "bad signature")
+    user = payload.get("user", {}).get("username") or payload.get("user", {}).get("id", "unknown")
+    status = "approved" if action["action_id"] == "sg_approve" else "denied"
+    db.info["via_key"] = f"slack:{user}"
+    if approval.status != "pending":
+        return {"replace_original": True, "text": f"Already {approval.status} by {approval.decided_by}."}
+    decide_approval(db, t, approval, status, DecisionIn(decided_by=f"slack:{user}",
+                                                        reason=f"{status.title()} in Slack", ttl_minutes=60))
+    return {"replace_original": True,
+            "text": f"{'✅ Approved for 1 hour' if status == 'approved' else '⛔ Denied'} by @{user}: "
+                    f"{approval.group_a} ⟷ {approval.group_b} for `{approval.resource_uri}`"}

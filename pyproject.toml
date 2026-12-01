@@ -14,6 +14,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.6"]
 postgres = ["psycopg[binary]>=3.2"]
+# then: python -m spacy download en_core_web_sm   (or en_core_web_lg for better recall)
+ner = ["presidio-analyzer>=2.2"]
 
 [build-system]
 requires = ["setuptools>=69"]

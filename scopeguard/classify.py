@@ -109,6 +109,7 @@ DETECTOR_LEVEL = {
     "email": "confidential",
     "phone": "confidential",
     "account": "confidential",
+    "person": "confidential",
     "ifsc": "internal",
 }
 
@@ -129,7 +130,10 @@ class Classification:
     redacted_snippet: str | None = None
 
 
-def find_pii(text: str) -> list[Finding]:
+def find_pii(text: str, names: bool = False) -> list[Finding]:
+    """names=True adds personal-name detection (NER). It is off for access-time
+    classification, where a name alone should not raise a file's sensitivity,
+    and on for the LLM proxy, where names must not reach the model."""
     found: list[Finding] = []
     taken: list[tuple[int, int]] = []
 
@@ -163,6 +167,10 @@ def find_pii(text: str) -> list[Finding]:
         add("upi", m.start(), m.end())
     for m in PHONE_RE.finditer(text):
         add("phone", m.start(), m.end())
+    if names:
+        from .ner import name_spans
+        for st, en in name_spans(text):
+            add("person", st, en)
     return sorted(found, key=lambda f: f.start)
 
 
@@ -247,7 +255,8 @@ class Vault:
     seeing the value. After the reply comes back, restore() swaps them back.
     """
 
-    def __init__(self, min_level: str = "confidential"):
+    def __init__(self, min_level: str = "confidential", names: bool = True):
+        self.names = names
         # IFSC codes ("internal") identify a bank branch, not a person, and help
         # the model; only confidential-and-above values are swapped out.
         self.min_level = min_level
@@ -268,7 +277,7 @@ class Vault:
         return tok
 
     def tokenize(self, text: str) -> str:
-        findings = [f for f in find_pii(text) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
+        findings = [f for f in find_pii(text, names=self.names) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
         if not findings:
             return text
         out, pos = [], 0

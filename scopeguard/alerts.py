@@ -84,14 +84,31 @@ def _sev(reason: str) -> str:
     return SEVERITY.get(reason, "high" if reason == "response_withheld" else "medium")
 
 
-def notify(tenant: Tenant, alert: Alert, event: Event, extra: str = "") -> None:
-    text = f":rotating_light: *ScopeGuard {alert.severity.upper()}* `{alert.detector}`\n{alert.explanation}{extra}"
-    log.warning("ALERT %s %s %s", alert.severity, alert.detector, alert.explanation)
+def post_slack(tenant: Tenant, payload: dict) -> None:
     if not tenant.slack_webhook:
         return
     try:
-        req = urllib.request.Request(tenant.slack_webhook, data=json.dumps({"text": text}).encode(),
+        req = urllib.request.Request(tenant.slack_webhook, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=5)
     except Exception as exc:  # alerting must never break the request path
         log.error("slack notify failed: %s", exc)
+
+
+def approval_blocks(approval, agent_name: str, purpose: str) -> dict:
+    """Slack message with Approve / Deny buttons (handled by POST /slack/actions)."""
+    text = (f":construction: *Information barrier: approval needed*\nAgent *{agent_name}* (task: {purpose}) wants "
+            f"`{approval.resource_uri}`, which would mix *{approval.group_a}* and *{approval.group_b}*.")
+    return {"text": text, "blocks": [
+        {"type": "section", "text": {"type": "mrkdwn", "text": text}},
+        {"type": "actions", "elements": [
+            {"type": "button", "style": "primary", "text": {"type": "plain_text", "text": "Approve 1h"},
+             "action_id": "sg_approve", "value": approval.id},
+            {"type": "button", "style": "danger", "text": {"type": "plain_text", "text": "Deny"},
+             "action_id": "sg_deny", "value": approval.id}]}]}
+
+
+def notify(tenant: Tenant, alert: Alert, event: Event, extra: str = "") -> None:
+    text = f":rotating_light: *ScopeGuard {alert.severity.upper()}* `{alert.detector}`\n{alert.explanation}{extra}"
+    log.warning("ALERT %s %s %s", alert.severity, alert.detector, alert.explanation)
+    post_slack(tenant, {"text": text})
