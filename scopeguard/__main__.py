@@ -3,6 +3,7 @@
     python -m scopeguard init-tenant --name "Acme Finance" [--mode monitor]
     python -m scopeguard serve [--host 0.0.0.0 --port 8080]
     python -m scopeguard verify --tenant ten_...
+    python -m scopeguard redteam --admin-key ... --agent-id agt_... --agent-key ...
 """
 from __future__ import annotations
 
@@ -32,7 +33,18 @@ def main() -> None:
     sc.add_argument("--cta", help="closing line for the report, e.g. who to contact")
     sc.add_argument("--anonymize", action="store_true", help="hash user emails before writing the report")
     sc.add_argument("--include-other", action="store_true", help="list non-AI apps too")
+    rt = sub.add_parser("redteam", help="attack an agent's contract with dry-run probes and write a report")
+    rt.add_argument("--url", default="http://localhost:8080")
+    rt.add_argument("--admin-key", required=True)
+    rt.add_argument("--agent-id", required=True)
+    rt.add_argument("--agent-key", required=True)
+    rt.add_argument("--out", default="redteam-report.md")
+    rt.add_argument("--json", dest="json_out")
     a = p.parse_args()
+
+    if a.cmd == "redteam":
+        from .redteam import main as redteam_main
+        raise SystemExit(redteam_main(a))
 
     if a.cmd == "shadow-scan":
         shadow_scan(a)

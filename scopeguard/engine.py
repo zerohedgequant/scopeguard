@@ -206,17 +206,36 @@ def find_task(db: Session, agent: Agent, task_id: str | None) -> tuple[Task | No
         if t and t.agent_id == agent.id and t.tenant_id == agent.tenant_id:
             return t, 1.0
         return None, 1.0
+    # Red-team tasks are only ever bound by explicit id, so a probe run never captures real traffic.
     open_tasks = db.execute(
-        select(Task).where(Task.agent_id == agent.id, Task.status == "open")
+        select(Task).where(Task.agent_id == agent.id, Task.status == "open", Task.redteam.is_(False))
     ).scalars().all()
     if len(open_tasks) == 1:
         return open_tasks[0], 0.6
     if len(open_tasks) > 1:
         return None, 0.6  # ambiguous: refuse to guess which contract applies
     last = db.execute(
-        select(Task).where(Task.agent_id == agent.id).order_by(Task.opened_at.desc()).limit(1)
+        select(Task).where(Task.agent_id == agent.id, Task.redteam.is_(False))
+        .order_by(Task.opened_at.desc()).limit(1)
     ).scalar_one_or_none()
     return last, 0.6  # a closed task here means post-task access
+
+
+def redteam_run(db: Session, agent: Agent, task: Task | None, header: str | None) -> Task | None:
+    """The red-team task this call belongs to, or None for a normal call.
+
+    A call is a dry run if its own task is a red-team task, or if it names an open
+    red-team task of the same agent in X-ScopeGuard-Redteam (that is how the probe
+    suite tests "no task" and "wrong task" without forwarding anything). A header
+    naming anything else is ignored, so an agent cannot use it to probe quietly.
+    """
+    if task is not None and task.redteam:
+        return task
+    if header:
+        run = db.get(Task, header)
+        if run and run.redteam and run.agent_id == agent.id and run.status == "open":
+            return run
+    return None
 
 
 def task_view(t: Task) -> TaskView:
@@ -327,7 +346,7 @@ def record(db: Session, tenant: Tenant, agent: Agent | None, task: Task | None, 
            decision: str, reasons: list[str], res: ResourceInfo | None, confidence: float,
            severity: str = "medium", source: str = "mcp_gateway", tool: str | None = None,
            destination: str | None = None, nbytes: int = 0, snippet: str | None = None,
-           server: dict | None = None, detail: dict | None = None) -> Event:
+           server: dict | None = None, detail: dict | None = None, alert: bool = True) -> Event:
     e = audit.append(
         db, tenant.id, kind="access", source=source, agent_id=agent.id if agent else None,
         task_id=task.id if task else None, actor=agent.owner_email if agent else None,
@@ -338,7 +357,7 @@ def record(db: Session, tenant: Tenant, agent: Agent | None, task: Task | None, 
         server_name=(server or {}).get("name"), server_version=(server or {}).get("version"),
         detail=detail or {},
     )
-    if reasons:
+    if reasons and alert:
         maybe_alert(db, tenant, e, severity, confidence)
     return e
 

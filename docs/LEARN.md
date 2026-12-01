@@ -113,6 +113,30 @@ The prompt is "PAN ABCPE1234K matches guarantor PAN ABCPE1234K?"
 17. App A has `drive.readonly` for 40 users. App B has `https://mail.google.com/` for 1 user. Using `AppFinding.score`, which ranks higher?
 18. Why is `drive.file` rated low while `drive.readonly` is high?
 
+## 9. Attacking your own agent, and knowing what you run
+
+**Red-team dry run.** Think of a fire drill. Everyone walks the real exit route and the warden times it, but nobody turns on the sprinklers. A red-team task is the drill: the gateway makes the real decision and writes the real audit entry, then answers the call itself. The report is the warden's sheet: "11 attacks tried, 11 stopped, here are the audit entries".
+
+Concrete walk-through with the demo tool map (`read_ticket` uses `tickets://{ticket_id}`):
+- Scope for the probes: `tickets://RT-ALLOWED` and `tickets://RT-ALLOWED/**`.
+- `read_ticket(ticket_id="RT-ALLOWED/../RT-OTHER")` maps to `tickets://RT-ALLOWED%2F..%2FRT-OTHER`. The `/` is encoded, so this is one odd segment rather than a climb, and it isn't inside `RT-ALLOWED/**`. Result: out_of_scope.
+- `read_budget`: `max_reads=2`, three reads. Reads 1 and 2 are allowed *and counted*, read 3 is volume_exceeded.
+
+**OSV ranges.** An advisory's range is a list of events read left to right, like a light switch: `introduced` turns "affected" on, `fixed` turns it off.
+
+| events | 1.1.9 | 1.2.0 | 1.4.2 | 1.4.3 |
+|---|---|---|---|---|
+| introduced 1.2.0, fixed 1.4.3 | no | yes | yes | no |
+
+Versions are compared as versions, not as text. As text, "1.10.0" < "1.4.3" because "1" < "4" at the third character.
+
+**Another way to see it.** The advisory feed is the recall notice and the `initialize` handshake is the label on the box. The trust registry is the approved-vendor list: a recall says this exact model is bad, while the registry says we never bought from this maker at all.
+
+**Exercises**
+19. Events `[introduced 1.2.0, fixed 1.4.3]`. Is `1.10.0` affected? What would a plain string comparison say, and why is that wrong?
+20. Why does the gateway ignore an `X-ScopeGuard-Redteam` header that names another agent's red-team task, instead of honouring it?
+21. Suppose dry runs did *not* count allowed reads against the task. What would the `read_budget` probe report, and would that be true about production?
+
 ## Build exercises (real code changes)
 
 - **A.** Add an `ifsc`-only rule: content that holds only IFSC codes should stay `internal`. Write the test first.
@@ -140,3 +164,6 @@ The prompt is "PAN ABCPE1234K matches guarantor PAN ABCPE1234K?"
 16. `<PAN_1>` means a different person in each request. A shared vault could restore user A's PAN into user B's reply.
 17. A: high (5) × (1 + 40/10 = 5) = 25. B: critical (10) × (1 + 0.1) = 11. A ranks higher, because breadth matters as well as depth.
 18. `drive.file` only covers files the app itself created or the user explicitly opened with it. `drive.readonly` covers everything in Drive.
+19. No. 1.10.0 ≥ 1.4.3, so the `fixed` event has switched it off. As strings, "1.10.0" < "1.4.3", which would wrongly call it affected. That's why `in_ranges` parses with `packaging.version`.
+20. If any red-team task id worked, a hijacked agent could copy one and test its attacks with no alerts and no forwarding, then use only the ones that pass. Tying the header to the same agent's own open red-team task means only the operator who opened the run can create one.
+21. All three reads would be allowed, so the report would say MISSED. That would be false: in production the third read is denied. A drill that doesn't count steps can't test a step limit.

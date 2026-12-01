@@ -24,7 +24,8 @@ log = logging.getLogger("scopeguard.alerts")
 SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 4, "critical": 6}
 SENSITIVITY_WEIGHT = {"public": 0.5, "internal": 1, "confidential": 2, "restricted": 3}
 ALERT_THRESHOLD = 4
-ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access"}
+ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vulnerable_component",
+                "unverified_server"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -43,6 +44,8 @@ EXPLAIN = {
     "action_approval": "This tool call is marked high-risk and needs a named human's approval before it runs.",
     "mnpi_in_prompt": "A restricted-list term (deal code, company or ticker) appeared in a prompt to an AI model.",
     "crossing_denied": "Compliance already denied this crossing for this task.",
+    "vulnerable_component": "The MCP server's reported version is covered by a known advisory; upgrade it.",
+    "unverified_server": "The MCP server is not in the trust registry, or this version has not been vetted.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
 }
 

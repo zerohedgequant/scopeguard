@@ -1,0 +1,8 @@
+{
+  "_note": "SYNTHETIC demo registry. A real one lists the MCP servers your security team has reviewed.",
+  "registry": "demo-registry",
+  "servers": [
+    {"name": "lender-loans-mcp", "publisher": "Lender IT (internal)", "versions": ">=1.4.0,<2", "source": "internal review 2026-11"},
+    {"name": "github-mcp-server", "publisher": "GitHub", "versions": "", "source": "vendor"}
+  ]
+}

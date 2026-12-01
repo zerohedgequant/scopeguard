@@ -1,0 +1,19 @@
+{
+  "_note": "SYNTHETIC demo advisory for the fake lender-loans-mcp server. Not a real vulnerability.",
+  "advisories": [
+    {
+      "id": "SGA-DEMO-2026-0001",
+      "summary": "lender-loans-mcp: search_borrowers ignores the caller's branch filter (demo advisory)",
+      "aliases": [],
+      "affected": [
+        {
+          "package": {"ecosystem": "npm", "name": "@lender/loans-mcp"},
+          "ranges": [{"type": "SEMVER", "events": [{"introduced": "1.2.0"}, {"fixed": "1.4.3"}]}],
+          "database_specific": {"server_names": ["lender-loans-mcp"]}
+        }
+      ],
+      "references": [{"type": "ADVISORY", "url": "https://example.invalid/advisories/SGA-DEMO-2026-0001"}],
+      "database_specific": {"severity": "HIGH"}
+    }
+  ]
+}

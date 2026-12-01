@@ -40,6 +40,8 @@ PERMISSIONS = [
     ("POST", "/v1/agents/{agent_id}/quarantine", {"admin", "compliance", "analyst"}),
     ("POST", "/v1/agents/{agent_id}/release", {"admin", "compliance"}),
     ("POST", "/v1/shadow-ai/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/advisories", {"admin", "compliance"}),
+    ("PUT", "/v1/trust-registry", {"admin", "compliance"}),
 ]
 
 
@@ -129,6 +131,7 @@ class TenantPatch(BaseModel):
     slack_signing_secret: str | None = None
     llm_mode: str | None = None
     internal_domains: list[str] | None = None
+    block_unverified_servers: bool | None = None
     changed_by: str = "admin"
 
     @field_validator("mode")
@@ -150,7 +153,8 @@ class TenantPatch(BaseModel):
 def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
             "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
-            "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or []}
+            "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or [],
+            "block_unverified_servers": bool(t.block_unverified_servers)}
 
 
 @router.patch("/tenant")
@@ -288,6 +292,8 @@ class TaskIn(BaseModel):
     ttl_minutes: int = Field(120, ge=1, le=7 * 24 * 60)
     # A scope covering a whole system (loans://**) needs a written reason, kept in the audit log.
     broad_scope_reason: str | None = None
+    # Dry-run task for the red-team probe suite: calls are judged and logged, never forwarded.
+    redteam: bool = False
 
     @model_validator(mode="after")
     def _broad(self):
@@ -319,7 +325,7 @@ def task_out(task: Task) -> dict:
             "allowed_destinations": task.allowed_destinations, "max_reads": task.max_reads,
             "reads_so_far": task.reads_so_far, "touched_groups": task.touched_groups,
             "max_sensitivity_read": task.max_sensitivity_read, "status": task.status,
-            "broad_scope_reason": task.broad_scope_reason,
+            "broad_scope_reason": task.broad_scope_reason, "redteam": bool(task.redteam),
             "opened_at": audit.iso(task.opened_at), "expires_at": audit.iso(task.expires_at),
             "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason}
 
@@ -581,6 +587,60 @@ def list_assets(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)
     return [{"kind": a.kind, "name": a.name, "version": a.version, "agent_id": a.agent_id,
              "first_seen": audit.iso(a.first_seen), "last_seen": audit.iso(a.last_seen)}
             for a in db.execute(select(Asset).where(Asset.tenant_id == t.id)).scalars()]
+
+
+# ---------------------------------------------------------------- advisories + trust registry
+@router.post("/advisories")
+async def import_advisories(request: Request, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Import OSV advisories (a list, or {"advisories": [...]}, or one record). Returns current exposures."""
+    from . import advisories as adv
+    body = await request.json()
+    records = body if isinstance(body, list) else body.get("advisories", [body])
+    try:
+        rows = adv.import_osv(db, t, records)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    eng.record_admin(db, t, "admin", "advisories/import", {"advisories": sorted({r.advisory_id for r in rows})})
+    return {"imported": len(rows), "exposures": adv.exposures(db, t.id)}
+
+
+@router.get("/advisories")
+def list_advisories(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from .db import Advisory
+    return [{"advisory_id": a.advisory_id, "package": a.package, "aliases": a.aliases, "severity": a.severity,
+             "summary": a.summary, "ranges": a.ranges, "versions": a.versions, "references": a.references}
+            for a in db.execute(select(Advisory).where(Advisory.tenant_id == t.id)).scalars()]
+
+
+@router.get("/exposures")
+def list_exposures(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """MCP servers seen in handshakes that a known advisory covers, with the version that fixes it."""
+    from . import advisories as adv
+    return adv.exposures(db, t.id)
+
+
+@router.put("/trust-registry")
+def put_registry(body: dict, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import advisories as adv
+    try:
+        rows = adv.load_registry(db, t, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    eng.record_admin(db, t, "admin", "trust-registry/load",
+                     {"registry": body.get("registry"), "servers": [f"{r.name} {r.versions}".strip() for r in rows]})
+    return get_registry(t, db)
+
+
+@router.get("/trust-registry")
+def get_registry(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import advisories as adv
+    from .db import TrustedServer
+    rows = db.execute(select(TrustedServer).where(TrustedServer.tenant_id == t.id)).scalars().all()
+    seen = db.execute(select(Asset).where(Asset.tenant_id == t.id, Asset.kind == "mcp_server")).scalars().all()
+    return {"servers": [{"name": r.name, "publisher": r.publisher, "versions": r.versions, "source": r.source}
+                        for r in rows],
+            "seen": [{"name": a.name, "version": a.version, "trust": adv.trust_status(db, t.id, a.name, a.version)}
+                     for a in seen]}
 
 
 @router.post("/admin/sweep")

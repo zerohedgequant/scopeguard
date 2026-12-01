@@ -59,6 +59,8 @@ class Tenant(Base):
     llm_mode: Mapped[str] = mapped_column(String, default="tokenize")
     # Domains that count as inside the firm (for MNPI egress); empty = no send allowed after MNPI.
     internal_domains: Mapped[list] = mapped_column(JSON, default=list)
+    # Refuse MCP servers that are missing from the trust registry (enforce mode only).
+    block_unverified_servers: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -143,6 +145,9 @@ class Task(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     close_reason: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Red-team task: every call is evaluated and logged but never forwarded to the tool server,
+    # and it pages nobody. Opened by `python -m scopeguard redteam`.
+    redteam: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class ResourceRule(Base):
@@ -296,6 +301,37 @@ class Asset(Base):
     agent_id: Mapped[str | None] = mapped_column(String, nullable=True)
     first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Advisory(Base):
+    """One vulnerability advisory for one MCP server package, imported in OSV format."""
+
+    __tablename__ = "advisories"
+    __table_args__ = (UniqueConstraint("tenant_id", "advisory_id", "package"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("adv"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    advisory_id: Mapped[str] = mapped_column(String)  # e.g. GHSA-xxxx or CVE-2026-1234
+    package: Mapped[str] = mapped_column(String)  # lower-cased package or MCP server name
+    aliases: Mapped[list] = mapped_column(JSON, default=list)  # other names the server reports
+    ranges: Mapped[list] = mapped_column(JSON, default=list)  # OSV range events
+    versions: Mapped[list] = mapped_column(JSON, default=list)  # explicitly listed affected versions
+    severity: Mapped[str] = mapped_column(String, default="high")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    references: Mapped[list] = mapped_column(JSON, default=list)
+    imported_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class TrustedServer(Base):
+    """An entry of the MCP server trust registry: who publishes it and which versions are vetted."""
+
+    __tablename__ = "trusted_servers"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("trs"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    publisher: Mapped[str] = mapped_column(String, default="")
+    versions: Mapped[str] = mapped_column(String, default="")  # PEP 440 specifier, "" = any
+    source: Mapped[str] = mapped_column(String, default="")
+    added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 def make_engine(url: str | None = None):

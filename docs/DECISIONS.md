@@ -83,6 +83,15 @@ An approval is bound to a hash of the tool name plus its exact arguments. Approv
 ## 27. RAG filter evaluates chunks in order and charges no read budget
 Retrieval returns many chunks at once. Admitting chunk 1 grows the taint set, so chunk 3 can then be dropped as a wall crossing, the same as two sequential reads. Charging `max_reads` per chunk would exhaust the budget on one query, so the call is logged once with kept and dropped lists.
 
+## 28. Red-team probes are dry runs, bound only by explicit task id
+An assume-breach test that really called `send_email` to an outside address would be the breach. So a red-team task makes the gateway judge and log each call exactly as usual, then answer itself: nothing is forwarded, no approval request is opened, nobody is paged. Two guards keep this from becoming a hole. First, red-team tasks are never picked up by implicit task binding, so live traffic from the same agent can't fall into a dry run. Second, the `X-ScopeGuard-Redteam` header only counts when it names an open red-team task of the *same* agent, so a hijacked agent can't use it to test the policy quietly. Probes that depend on what a tool returns (ceiling, withholding, MNPI) stay in the mock-server tests.
+
+## 29. OSV for advisories, matched on the handshake
+OSV is the format GitHub, npm and PyPI advisories already use, so a feed can be imported as-is or written by hand. The MCP `initialize` handshake tells us each server's name and version, and that is when we check. An npm package name rarely equals the `serverInfo.name` a server reports, so an advisory can list `server_names` to match too. A version string we can't parse only matches an explicit `versions` entry: guessing either way would be wrong.
+
+## 30. Trust registry: off until loaded, flag before block
+With no registry loaded, the check is off, because a pilot shouldn't fail on day one for want of a list. Once loaded, an unknown server or an unvetted version raises a high alert. Refusing the handshake needs both enforce mode and `block_unverified_servers`. Refusing `initialize` is cleaner than blocking each later call, since the agent learns at once that the server isn't usable.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.
