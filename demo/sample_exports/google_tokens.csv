@@ -1,0 +1,11 @@
+user,clientId,displayText,anonymous,nativeApp,scopes
+priya@demo-nbfc.in,1001.apps.googleusercontent.com,Otter.ai,False,False,https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/userinfo.email openid
+rahul@demo-nbfc.in,1001.apps.googleusercontent.com,Otter.ai,False,False,https://www.googleapis.com/auth/calendar.readonly openid
+rahul@demo-nbfc.in,1002.apps.googleusercontent.com,Fireflies.ai Notetaker,False,False,https://mail.google.com/ https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/drive.readonly
+meena@demo-nbfc.in,1003.apps.googleusercontent.com,ChatGPT,False,False,https://www.googleapis.com/auth/drive.readonly openid
+asha@demo-nbfc.in,1003.apps.googleusercontent.com,ChatGPT,False,False,https://www.googleapis.com/auth/drive.readonly openid
+imran@demo-nbfc.in,1003.apps.googleusercontent.com,ChatGPT,False,False,https://www.googleapis.com/auth/drive.file openid
+imran@demo-nbfc.in,1004.apps.googleusercontent.com,Zapier,False,False,https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/spreadsheets
+suresh@demo-nbfc.in,1005.apps.googleusercontent.com,LoanDesk Summary Bot,False,False,https://www.googleapis.com/auth/gmail.readonly
+suresh@demo-nbfc.in,1006.apps.googleusercontent.com,Zoom,False,False,https://www.googleapis.com/auth/calendar openid
+pooja@demo-nbfc.in,1007.apps.googleusercontent.com,Grammarly,False,False,https://www.googleapis.com/auth/documents openid

@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse
 from .api import router as api_router
 from .db import make_engine, make_sessionmaker
 from .gateway import router as gw_router
+from .llm_proxy import router as llm_router
 from .sweeper import sweep
 
 log = logging.getLogger("scopeguard")
@@ -50,6 +51,7 @@ def create_app(db_url: str | None = None, sweep_seconds: float | None = None,
     app.state.engine = engine
     app.include_router(api_router)
     app.include_router(gw_router)
+    app.include_router(llm_router)
 
     @app.get("/health")
     def health():

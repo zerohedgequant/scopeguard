@@ -23,7 +23,20 @@ def main() -> None:
     sv.add_argument("--port", type=int, default=8080)
     vf = sub.add_parser("verify", help="verify a tenant's audit chain directly from the database")
     vf.add_argument("--tenant", required=True)
+    sc = sub.add_parser("shadow-scan", help="find AI apps with OAuth access to Google/Microsoft data (runs offline)")
+    sc.add_argument("--google", help="Admin SDK tokens JSON or GAM 'print tokens' CSV")
+    sc.add_argument("--microsoft", help="JSON with servicePrincipals, oauth2PermissionGrants, users")
+    sc.add_argument("--out", default="shadow-ai-report.html")
+    sc.add_argument("--json", dest="json_out", help="also write the raw findings as JSON")
+    sc.add_argument("--org", default="Your organisation")
+    sc.add_argument("--cta", help="closing line for the report, e.g. who to contact")
+    sc.add_argument("--anonymize", action="store_true", help="hash user emails before writing the report")
+    sc.add_argument("--include-other", action="store_true", help="list non-AI apps too")
     a = p.parse_args()
+
+    if a.cmd == "shadow-scan":
+        shadow_scan(a)
+        return
 
     if a.cmd == "serve":
         import uvicorn
@@ -37,6 +50,29 @@ def main() -> None:
         elif a.cmd == "verify":
             from .audit import verify
             print(json.dumps(verify(db, a.tenant), indent=2))
+
+
+def shadow_scan(a) -> None:
+    import secrets
+    from pathlib import Path
+
+    from . import shadow_ai as sa
+    if not a.google and not a.microsoft:
+        raise SystemExit("give --google and/or --microsoft")
+    grants = []
+    if a.google:
+        grants += sa.parse_google(Path(a.google).read_text(encoding="utf-8-sig"))
+    if a.microsoft:
+        grants += sa.parse_microsoft(Path(a.microsoft).read_text(encoding="utf-8-sig"))
+    result = sa.scan(grants, include_other=a.include_other)
+    if a.anonymize:
+        result = sa.anonymize(result, secrets.token_hex(8))
+    Path(a.out).write_text(sa.to_html(result, a.org, a.cta), encoding="utf-8")
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps(result, indent=2), encoding="utf-8")
+    s = result["summary"]
+    print(f"{s['ai_apps']} AI apps (+{s['possible_ai_apps']} possible) across {s['users_with_ai_apps']} users; "
+          f"{s['critical']} critical. Report: {a.out}")
 
 
 if __name__ == "__main__":

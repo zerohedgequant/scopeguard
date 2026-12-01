@@ -35,8 +35,25 @@ A self-hosted gateway must reach internal tool servers on private IPs, so we can
 ## 11. Whole-system scopes need a reason
 `loans://**` is allowed only with `broad_scope_reason` (10+ characters), which is written to the audit chain. Broad access stays possible but is always justified on the record. Walls still apply inside a broad scope.
 
+## 12. LLM proxy: tokenize, don't just mask
+`<PAN_1>` instead of `[PAN]`, with the same value always getting the same placeholder within one request. The model can still reason ("<PAN_1> appears on both the loan and the guarantor form") and the reply comes back with real values. The map lives in memory for one request and is never stored. `mask` mode is there for teams that don't want real values in replies at all.
+
+## 13. Provider keys live on ScopeGuard, not in apps
+Apps authenticate to the proxy with their ScopeGuard agent key, and the proxy adds the real OpenAI/Anthropic key. A leaked app config then leaks nothing usable outside the network, every model call is attributable to an agent, and rotating the provider key is one change.
+
+## 14. Streaming restore with a hold-back buffer
+Streams arrive in fragments, so `<PAN_1>` can arrive as `<PA` + `N_1>`. The restorer holds back any tail that could still be the start of a placeholder (up to 24 characters of `<`, capitals, digits and `_`) and releases it once it completes or clearly isn't one. Each SSE event is rewritten whole, so event names stay intact for the SDKs.
+
+## 15. IFSC is not redacted for the model
+An IFSC names a bank branch, not a person, and the model needs it ("HDFC salary account"). Only confidential-and-above detectors are tokenized. Personal names are not caught yet. That needs NER (Presidio), the next classifier layer.
+
+## 16. Shadow AI scan runs offline on exports
+No OAuth app of ours asks for admin consent. That would be a hard ask for a first contact and a trust problem for a security vendor. The admin exports grants with tools they already trust (GAM, Graph PowerShell) and runs the scan locally. `--anonymize` hashes user emails so the report can be shared with us or an audit partner without personal data.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.
 - Slack alerts are a plain webhook message. Interactive approve and deny buttons need a public callback URL.
 - Admin auth is a single tenant admin key. RBAC (admin, compliance, analyst) and SSO come next.
+- There are no DB migrations yet (new columns such as `tenants.llm_mode` need a fresh DB). Add Alembic before the first pilot.
+- The LLM proxy covers chat completions and messages only (no embeddings, Responses API or files). Tool-call argument streams (`input_json_delta`) are not restored mid-stream.

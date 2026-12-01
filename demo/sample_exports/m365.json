@@ -1,0 +1,18 @@
+{
+  "servicePrincipals": [
+    {"Id": "sp-1", "AppId": "a1", "AppDisplayName": "Read AI Meeting Notes", "PublisherName": "Read AI"},
+    {"Id": "sp-2", "AppId": "a2", "AppDisplayName": "Claude for Microsoft 365", "PublisherName": "Anthropic"},
+    {"Id": "sp-3", "AppId": "a3", "AppDisplayName": "Adobe Acrobat", "PublisherName": "Adobe"},
+    {"Id": "sp-4", "AppId": "a4", "AppDisplayName": "Collections GPT Helper", "PublisherName": "Unverified"}
+  ],
+  "oauth2PermissionGrants": [
+    {"ClientId": "sp-1", "ConsentType": "AllPrincipals", "PrincipalId": null, "Scope": "User.Read Calendars.Read OnlineMeetingTranscript.Read.All offline_access"},
+    {"ClientId": "sp-2", "ConsentType": "Principal", "PrincipalId": "u-1", "Scope": "User.Read Files.Read.All Mail.Read offline_access"},
+    {"ClientId": "sp-3", "ConsentType": "Principal", "PrincipalId": "u-2", "Scope": "User.Read Files.ReadWrite"},
+    {"ClientId": "sp-4", "ConsentType": "Principal", "PrincipalId": "u-2", "Scope": "Mail.ReadWrite Sites.Read.All offline_access"}
+  ],
+  "users": [
+    {"Id": "u-1", "UserPrincipalName": "cfo@demo-nbfc.in"},
+    {"Id": "u-2", "UserPrincipalName": "collections.lead@demo-nbfc.in"}
+  ]
+}

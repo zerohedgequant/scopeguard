@@ -93,6 +93,26 @@ In a pilot, ScopeGuard runs in `monitor`: nothing is blocked, and everything wro
 
 ---
 
+## 7. Tokenization vs masking (LLM proxy)
+
+The prompt is "PAN ABCPE1234K matches guarantor PAN ABCPE1234K?"
+
+- Masking sends "PAN [PAN] matches guarantor PAN [PAN]?", and the model can't tell whether they match.
+- Tokenizing sends "PAN <PAN_1> matches guarantor PAN <PAN_1>?", and the model can answer "yes, same PAN" without seeing it.
+
+**Another way to see it.** This works like a clearing house's anonymous IDs. Counterparties trade against "Member 41" and the clearing house alone knows who that is.
+
+**Exercises**
+14. Two *different* PANs appear in one prompt. What placeholders does the model see? Check with `python -c "from scopeguard.classify import Vault; print(Vault().tokenize('ABCPE1234K and ABCPF5678L'))"`.
+15. A stream sends `"<PA"`, `"N_1> ok"`. Walk through `StreamRestorer.feed` by hand. What comes out after each call?
+16. Why must the vault never be shared across requests (or users)?
+
+## 8. Shadow AI risk
+
+**Exercises**
+17. App A has `drive.readonly` for 40 users. App B has `https://mail.google.com/` for 1 user. Using `AppFinding.score`, which ranks higher?
+18. Why is `drive.file` rated low while `drive.readonly` is high?
+
 ## Build exercises (real code changes)
 
 - **A.** Add an `ifsc`-only rule: content that holds only IFSC codes should stay `internal`. Write the test first.
@@ -115,3 +135,8 @@ In a pilot, ScopeGuard runs in `monitor`: nothing is blocked, and everything wro
 10. Approval required again, because approvals carry `expires_at` and expired ones are ignored.
 12. 2 × 1 × 0.6 = 1.2, so no instant alert (digest material).
 13. 4 × 3 × 1.0 = 12, so it alerts.
+14. `<PAN_1> and <PAN_2>`, because different values get different numbers.
+15. After the first call it returns "" and holds back `<PA`. After the second it returns `ABCPE1234K ok` (the real PAN).
+16. `<PAN_1>` means a different person in each request. A shared vault could restore user A's PAN into user B's reply.
+17. A: high (5) × (1 + 40/10 = 5) = 25. B: critical (10) × (1 + 0.1) = 11. A ranks higher, because breadth matters as well as depth.
+18. `drive.file` only covers files the app itself created or the user explicitly opened with it. `drive.readonly` covers everything in Drive.

@@ -26,7 +26,40 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | Modes | `monitor` (flag only, for the pilot) or `enforce` (block). |
 | Inventory | Server and client name and version from the MCP `initialize` handshake, which later feeds patch-lag work. |
 
-Not in the MVP (see the blueprint): AI virtual patching, patch-lag defense, Presidio NER, LLM triage, SSO, Postgres RLS.
+| **LLM proxy** | An OpenAI/Anthropic-compatible endpoint. Aadhaar, PAN, account numbers, card, phone and email become `<PAN_1>`-style placeholders before the prompt leaves, and the reply gets the real values back (streaming too). Provider keys stay on ScopeGuard. |
+| **Shadow AI scan** | An offline scan of Google Workspace / Microsoft 365 OAuth grants. It lists every AI app that can reach company data, how far it reaches, and who connected it. |
+
+Not in the MVP (see the blueprint): AI virtual patching, patch-lag defense, Presidio NER (so personal *names* are not redacted yet), LLM triage, SSO, Postgres RLS.
+
+## LLM proxy (for firms that don't use MCP)
+
+Change only the base URL and use a ScopeGuard agent key as the API key:
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://scopeguard:8080/llm/openai/v1", api_key="sg_agent_...")
+
+import anthropic
+client = anthropic.Anthropic(base_url="http://scopeguard:8080/llm/anthropic", api_key="sg_agent_...")
+```
+
+On the server, set `SCOPEGUARD_OPENAI_API_KEY` and/or `SCOPEGUARD_ANTHROPIC_API_KEY`. For Gemini, Azure OpenAI or a local vLLM, point `SCOPEGUARD_OPENAI_BASE_URL` at its OpenAI-compatible endpoint. `PATCH /v1/tenant {"llm_mode": ...}` picks one of three modes:
+
+- `tokenize` (default): redact, then restore values in the reply.
+- `mask`: the reply stays masked.
+- `off`: pass through, but count what would have been redacted.
+
+```bash
+python demo/llm_proxy_demo.py   # shows: what the app sent / what the model saw / what came back / the audit entry
+```
+
+## Shadow AI scan (free lead magnet)
+
+```bash
+python -m scopeguard shadow-scan --google google_tokens.csv --microsoft m365.json --org "Acme Finance" --out report.html
+```
+
+Export steps and how to read the report: [docs/SHADOW_AI_SCAN.md](docs/SHADOW_AI_SCAN.md).
 
 ## Run the demo (2 minutes)
 
@@ -90,10 +123,12 @@ scopeguard/
   alerts.py     scoring, dedupe, Slack
   sweeper.py    expiry and stale approvals
   report.py     evidence report
+  llm_proxy.py  OpenAI/Anthropic-compatible proxy with PII tokenization
+  shadow_ai.py  OAuth-grant scanner and HTML report
   sdk.py        Python SDK
   ui.py         dashboard (single HTML page)
-demo/           fake NBFC MCP server and narrated demo
-tests/          36 tests: policy, classifier, chain tampering, gateway end to end, tenant isolation
+demo/           fake NBFC MCP server, fake model provider, sample OAuth exports, narrated demos
+tests/          51 tests: policy, classifier, chain tampering, gateway, LLM proxy (incl. streaming), shadow scan, tenant isolation
 docs/           DECISIONS.md, LEARN.md (concepts and exercises)
 ```
 

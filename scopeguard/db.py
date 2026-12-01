@@ -51,6 +51,8 @@ class Tenant(Base):
     default_sensitivity: Mapped[str] = mapped_column(String, default="internal")
     admin_key_hash: Mapped[str] = mapped_column(String, unique=True)
     slack_webhook: Mapped[str | None] = mapped_column(String, nullable=True)
+    # LLM proxy: tokenize (redact, restore in reply) | mask (redact, keep masked) | off (count only)
+    llm_mode: Mapped[str] = mapped_column(String, default="tokenize")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
