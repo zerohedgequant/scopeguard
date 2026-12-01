@@ -104,15 +104,19 @@ def domain_allowed(destination: str, allowed: list[str]) -> bool:
     return False
 
 
-def wall_crossing(owner_group: str | None, task: TaskView, access: Access,
+def wall_crossing(owner_group: str | list[str] | None, task: TaskView, access: Access,
                   barriers: set[tuple[str, str]], approved: set[tuple[str, str]]) -> Crossing | None:
-    """Blueprint 6.5. (a) owner vs resource, (b) mixing inside one task via the taint set."""
+    """Blueprint 6.5. (a) owner vs resource, (b) mixing inside one task via the taint set.
+
+    owner_group may be a list: with directory sync an owner can sit in several groups.
+    """
     new = set(access.groups)
     touched = set(task.touched_groups)
-    if owner_group:
+    owners = [owner_group] if isinstance(owner_group, str) else list(owner_group or [])
+    for og in sorted(owners):
         for g in sorted(new):
-            p = pair(owner_group, g)
-            if g != owner_group and p in barriers and p not in approved:
+            p = pair(og, g)
+            if g != og and p in barriers and p not in approved:
                 return Crossing("owner_vs_resource", p)
     for a in sorted(touched):
         for b in sorted(new):
@@ -123,7 +127,7 @@ def wall_crossing(owner_group: str | None, task: TaskView, access: Access,
 
 
 def evaluate(*, now: datetime, mode: str, approvals_enabled: bool, agent_status: str,
-             owner_group: str | None, task: TaskView | None, access: Access,
+             owner_group: str | list[str] | None, task: TaskView | None, access: Access,
              barriers: set[tuple[str, str]], approved: set[tuple[str, str]]) -> Decision:
     block = "deny" if mode == "enforce" else "flag"
 

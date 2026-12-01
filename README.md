@@ -32,6 +32,9 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | Name redaction | Personal names are tokenized in LLM prompts, using context rules (Borrower:, Smt., Dear …) plus Presidio NER when it is installed (`pip install ".[ner]"`). |
 | Role keys | `POST /v1/keys` issues admin, compliance, analyst and auditor keys. The full permission table is at the top of `api.py`, and every admin action records which key made it. |
 | Slack approvals | Wall-crossing requests post Approve and Deny buttons. `POST /slack/actions` verifies Slack's signature and rejects replays. |
+| Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
+| Identity sync | SCIM 2.0 for Okta and Entra ID at `/scim/v2`. Directory groups drive walls, and a leaver's agents are quarantined automatically. See [docs/IDENTITY.md](docs/IDENTITY.md). |
+| Kubernetes | A hardened Helm chart in `deploy/helm/scopeguard`. See [docs/DEPLOY.md](docs/DEPLOY.md). |
 | Upgrades | Additive schema changes are applied automatically at startup, so existing data is kept. |
 
 ## LLM proxy (for firms that don't use MCP)
