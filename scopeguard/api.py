@@ -42,6 +42,7 @@ PERMISSIONS = [
     ("POST", "/v1/shadow-ai/", {"admin", "compliance", "analyst"}),
     ("POST", "/v1/advisories", {"admin", "compliance"}),
     ("PUT", "/v1/trust-registry", {"admin", "compliance"}),
+    ("POST", "/v1/patches", {"admin", "compliance"}),
 ]
 
 
@@ -641,6 +642,109 @@ def get_registry(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db
                         for r in rows],
             "seen": [{"name": a.name, "version": a.version, "trust": adv.trust_status(db, t.id, a.name, a.version)}
                      for a in seen]}
+
+
+# ---------------------------------------------------------------- virtual patches
+class PatchIn(BaseModel):
+    name: str
+    description: str = ""
+    advisory_id: str | None = None
+    match: dict
+    effect: str = "deny"
+    on_trip: str = Field("alert", pattern="^(alert|rollback)$")
+    max_blocks_per_hour: int = Field(100, ge=1, le=100000)
+    created_by: str = "admin"
+
+
+def _patch(db: Session, t: Tenant, pid: str):
+    from .db import VirtualPatch
+    return owned(db, VirtualPatch, pid, t)
+
+
+@router.post("/patches")
+def create_patch(body: PatchIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import vpatch
+    from .db import VirtualPatch
+    try:
+        m = vpatch.validate(body.match, body.effect)
+    except vpatch.PatchError as exc:
+        raise HTTPException(422, str(exc)) from None
+    p = VirtualPatch(tenant_id=t.id, **{**body.model_dump(), "match": m})
+    db.add(p)
+    db.commit()
+    eng.record_admin(db, t, body.created_by, "patch/create", vpatch.patch_out(p))
+    return vpatch.patch_out(p)
+
+
+class FromAdvisoryIn(BaseModel):
+    advisory_id: str
+    tool: str | None = None
+    created_by: str = "admin"
+    use_model: bool = False
+
+
+@router.post("/patches/from-advisory")
+def patch_from_advisory(body: FromAdvisoryIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Draft a shield for an advisory. use_model=true asks a Claude model for a narrower rule
+    (needs SCOPEGUARD_DRAFT_MODEL); either way the result is a draft a human must replay and activate."""
+    from . import vpatch
+    try:
+        if body.use_model:
+            p = vpatch.draft_with_model(db, t, body.advisory_id, body.created_by)
+        else:
+            p = vpatch.from_advisory(db, t, body.advisory_id, body.tool, body.created_by)
+    except vpatch.PatchError as exc:
+        raise HTTPException(422, str(exc)) from None
+    eng.record_admin(db, t, body.created_by, "patch/draft", vpatch.patch_out(p))
+    return vpatch.patch_out(p)
+
+
+@router.get("/patches")
+def list_patches(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import vpatch
+    from .db import VirtualPatch
+    return [vpatch.patch_out(p) for p in db.execute(
+        select(VirtualPatch).where(VirtualPatch.tenant_id == t.id).order_by(VirtualPatch.created_at)).scalars()]
+
+
+@router.post("/patches/{pid}/replay")
+def replay_patch(pid: str, days: int = Query(30, ge=1, le=365), t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    from . import vpatch
+    p = _patch(db, t, pid)
+    out = vpatch.replay(db, t, p, days)
+    eng.record_admin(db, t, "admin", "patch/replay", {"patch": p.id, **{k: v for k, v in out.items()
+                                                                       if not k.startswith("sample")}})
+    return out
+
+
+class PatchStateIn(BaseModel):
+    state: str
+    ttl_days: int | None = None
+    force: bool = False
+    changed_by: str = "admin"
+
+
+@router.post("/patches/{pid}/state")
+def patch_state(pid: str, body: PatchStateIn, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import vpatch
+    p = _patch(db, t, pid)
+    before = p.state
+    try:
+        vpatch.set_state(db, p, body.state, body.ttl_days, body.force)
+    except vpatch.PatchError as exc:
+        raise HTTPException(422, str(exc)) from None
+    eng.record_admin(db, t, body.changed_by, "patch/state",
+                     {"patch": p.id, "from": before, "to": p.state, "forced": body.force,
+                      "expires_at": audit.iso(p.expires_at) if p.expires_at else None})
+    return vpatch.patch_out(p)
+
+
+@router.get("/patch-lag")
+def get_patch_lag(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Known-vulnerable MCP servers in use: how long each has been open and whether a patch shields it."""
+    from . import vpatch
+    return vpatch.patch_lag(db, t)
 
 
 @router.post("/admin/sweep")

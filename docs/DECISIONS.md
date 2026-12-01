@@ -92,6 +92,18 @@ OSV is the format GitHub, npm and PyPI advisories already use, so a feed can be 
 ## 30. Trust registry: off until loaded, flag before block
 With no registry loaded, the check is off, because a pilot shouldn't fail on day one for want of a list. Once loaded, an unknown server or an unvetted version raises a high alert. Refusing the handshake needs both enforce mode and `block_unverified_servers`. Refusing `initialize` is cleaner than blocking each later call, since the agent learns at once that the server isn't usable.
 
+## 31. Virtual patches are restrict-only and narrow
+A patch is written in a hurry, often from an advisory nobody has fully read, so the rule format makes the dangerous mistakes impossible rather than unlikely. There is no "allow" effect, so a patch can only shrink what a contract permits. A patch must name a server, a specific tool or a URI glob: stopping an agent outright is quarantine, which has its own audit trail. Regexes are capped at 200 characters and checked for nested quantifiers and backreferences, and the subject is cut to 10 kB, because a backtracking regex on the hot path would take the gateway down for everyone.
+
+## 32. Replay before activation, and every active patch expires
+Replay runs the rule over the last N days of stored tool calls. It reports what the rule would have matched, and more usefully what was *allowed* then and would be blocked now: those are the likely false positives. Events store the mapped URI, not raw arguments, so replay tests the pattern against each decoded URI segment, and says so in its output. Activation needs a replay in the last 24 hours (or an explicit, audited `force`). Every active patch expires within 30 days, because a forgotten patch turns into an unexplained outage months later. An active patch blocks in monitor mode too, since someone switched it on deliberately, as with action approvals.
+
+## 33. The tripwire defaults to paging, not rolling back
+Automatic rollback when a patch blocks too much sounds safe, but it hands an attacker a switch: flood the exploit until the shield turns itself off. So a patch a human wrote defaults to `on_trip: alert` and keeps blocking. A patch a model drafted defaults to `rollback`, because there the bigger risk is that the rule is wrong. Either way the trip is an alert and an audit entry.
+
+## 34. The model drafts, the validator and a human decide
+The advisory text is untrusted input (anyone can file one), and a model reading it can be steered. So the model only fills four fields (tool, argument, regex, rationale) through a JSON schema. A tool name it invents is rejected, the regex goes through the same validator as a human's, and the result is a draft that still needs a replay and a person to activate it. The model ID comes from configuration (`SCOPEGUARD_DRAFT_MODEL`), and drafting is off without it.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.
