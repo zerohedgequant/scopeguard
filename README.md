@@ -70,6 +70,24 @@ python -m scopeguard shadow-scan --google google_tokens.csv --microsoft m365.jso
 
 Export steps and how to read the report: [docs/SHADOW_AI_SCAN.md](docs/SHADOW_AI_SCAN.md).
 
+## Red-team your agent (assume breach)
+
+```bash
+python -m scopeguard redteam --admin-key sg_admin_... --agent-id agt_... --agent-key sg_agent_... --out redteam-report.md
+```
+
+It reads the agent's tool map and tries what a hijacked agent would: another borrower's record, `../` in an argument, a cloud-metadata URL, a bulk `*` query, mail to an outside or look-alike domain, a blown read budget, a closed task, an undeclared tool, an unapproved high-value payment. Every probe is a **dry run**: judged and written to the audit log, never forwarded to the tool, never paged. The exit code is non-zero if anything is missed, so it can run in CI. Sample: [demo/sample_exports/redteam-report.md](demo/sample_exports/redteam-report.md).
+
+## MCP advisories and trust registry
+
+```bash
+curl -X POST  $SG/v1/advisories     -H "Authorization: Bearer $ADMIN" -d @demo/feeds/osv-demo.json
+curl -X PUT   $SG/v1/trust-registry -H "Authorization: Bearer $ADMIN" -d @demo/feeds/trust-registry-demo.json
+curl          $SG/v1/exposures      -H "Authorization: Bearer $ADMIN"
+```
+
+Advisories use the OSV format (GitHub, npm and PyPI feeds import as-is). On every MCP `initialize`, the server's name and version are checked against both: a covered version raises a `vulnerable_component` alert, an unknown or unvetted server raises `unverified_server`. To refuse unverified servers outright, set `block_unverified_servers` in enforce mode. Both demo feeds are synthetic.
+
 ## Run the demo (2 minutes)
 
 ```bash
@@ -130,6 +148,8 @@ scopeguard/
   gateway.py    MCP proxy, SSRF guard, response inspection, inventory
   api.py        control-plane REST API
   alerts.py     scoring, dedupe, Slack
+  redteam.py    assume-breach probe suite (dry runs) and its report
+  advisories.py OSV advisory matching, exposures, MCP server trust registry
   sweeper.py    expiry and stale approvals
   report.py     evidence report
   llm_proxy.py  OpenAI/Anthropic-compatible proxy with PII tokenization

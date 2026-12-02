@@ -28,10 +28,11 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import advisories as adv
 from . import engine as eng
 from .classify import RANK, classify_text
 from .db import Asset, Tenant, utcnow
-from .policy import Access, wall_crossing
+from .policy import SEVERITY_RANK, Access, wall_crossing
 
 router = APIRouter()
 
@@ -138,11 +139,56 @@ def record_assets(db: Session, agent, client_info: dict | None, server_info: dic
     return server_info
 
 
+def check_server(db: Session, tenant: Tenant, agent, server: dict | None, rpc_id) -> JSONResponse | None:
+    """On initialize: alert on known-vulnerable versions and on servers missing from the trust registry.
+    In enforce mode with block_unverified_servers on, an unverified server is refused outright."""
+    if not server or not server.get("name"):
+        return None
+    name, version = str(server["name"]), str(server.get("version", "unknown"))
+    uri = f"mcp-server://{name}@{version}"
+    found = adv.advisories_for(db, tenant.id, name, version)
+    if found:
+        worst = max((f.severity for f in found), key=lambda s: SEVERITY_RANK.get(s, 1))
+        eng.record(db, tenant, agent, None, action="initialize", uri=uri, decision="flag",
+                   reasons=["vulnerable_component"], res=None, confidence=1.0, severity=worst, server=server,
+                   detail={"advisories": [f.to_dict() for f in found]})
+    status = adv.trust_status(db, tenant.id, name, version)
+    if status in ("unknown_server", "unvetted_version"):
+        block = tenant.block_unverified_servers and tenant.mode == "enforce"
+        ev = eng.record(db, tenant, agent, None, action="initialize", uri=uri, decision="deny" if block else "flag",
+                        reasons=["unverified_server"], res=None, confidence=1.0, severity="high", server=server,
+                        detail={"trust": status})
+        if block:
+            return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
+                             {"reasons": ["unverified_server"], "trust": status, "event_seq": ev.seq})
+    return None
+
+
+def redteam_reply(db: Session, tenant: Tenant, agent, task, run, rpc_id, d, res, action, uri, dest, tool, flags,
+                  confidence) -> JSONResponse:
+    """Red-team dry run: log the decision exactly as a real call would, but never forward,
+    never open an approval request and never page anyone. Allowed calls still count against
+    the task (budget, taint set), so multi-step probes such as "read 3 with a budget of 2" work."""
+    if d.proceeds and task is not None and task.redteam:
+        eng.commit_effects(db, task, action, res, d, flags)
+    ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=d.action, reasons=d.reasons,
+                    res=res, confidence=confidence, severity=d.severity(res.sensitivity), tool=tool,
+                    destination=dest, detail={"redteam_run": run.id, "dry_run": True}, alert=False)
+    verdict = {"decision": d.action, "reasons": d.reasons, "dry_run": True, "event_seq": ev.seq}
+    if d.proceeds:
+        result = {"content": [{"type": "text", "text": "[ScopeGuard red-team dry run: not forwarded]"}],
+                  "_meta": {"scopeguard": verdict}}
+        return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "result": result})
+    code = ERR_PENDING if d.action == "approve_required" else ERR_BLOCKED
+    return rpc_error(rpc_id, code, f"ScopeGuard red-team dry run: {d.action}", verdict)
+
+
 # ---------------------------------------------------------------- the endpoint
 @router.post("/mcp")
 @router.post("/mcp/{agent_key}")
 async def proxy(request: Request, agent_key: str | None = None, authorization: str | None = Header(None),
-                x_task_id: str | None = Header(None), db: Session = Depends(get_db)):
+                x_task_id: str | None = Header(None), x_scopeguard_redteam: str | None = Header(None),
+                db: Session = Depends(get_db)):
     key = agent_key or (authorization[7:] if authorization and authorization.lower().startswith("bearer ") else None)
     try:
         rpc = await request.json()
@@ -183,7 +229,11 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
         else:
             action, uri = "read", str(params.get("uri", ""))
         task, confidence = eng.find_task(db, agent, x_task_id)
+        run = eng.redteam_run(db, agent, task, x_scopeguard_redteam)
         d, res = eng.check(db, tenant, agent, task, action, uri, dest, flags=flags)
+        if run is not None:
+            return redteam_reply(db, tenant, agent, task, run, rpc_id, d, res, action, uri, dest, tool, flags,
+                                 confidence)
         if not d.proceeds:
             approval = None
             if d.action == "approve_required" and task is not None:
@@ -221,6 +271,9 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
         server = record_assets(db, agent, params.get("clientInfo"), (msg.get("result") or {}).get("serverInfo"))
         eng.record_admin(db, tenant, agent.owner_email, "mcp/initialize",
                          {"server": server, "client": params.get("clientInfo")}, agent_id=agent.id)
+        refused = check_server(db, tenant, agent, server, rpc_id)
+        if refused is not None:
+            return refused
 
     if guarded:
         text = response_text(msg)

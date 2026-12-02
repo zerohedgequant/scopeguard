@@ -30,6 +30,8 @@ SEVERITY = {
     "wall_crossing": "critical",
     "mnpi_egress": "critical",
     "action_approval": "medium",
+    "vulnerable_component": "high",
+    "unverified_server": "high",
 }
 APPROVABLE = {"wall_crossing", "action_approval"}
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
