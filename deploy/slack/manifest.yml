@@ -1,0 +1,27 @@
+# Slack app manifest for ScopeGuard alerts and approvals.
+# Create the app at https://api.slack.com/apps -> "Create New App" -> "From a manifest",
+# paste this file, then replace SCOPEGUARD_HOST with the public HTTPS address of your gateway.
+# Full steps: docs/SLACK_SETUP.md
+display_information:
+  name: ScopeGuard
+  description: AI agent access alerts and approvals
+  background_color: "#1f2933"
+  long_description: >-
+    Posts ScopeGuard alerts (out-of-scope access, information-barrier crossings, MNPI egress,
+    vulnerable MCP servers) to a channel, and lets named approvers approve or deny a held
+    agent action with one click. Every decision is written to ScopeGuard's tamper-evident audit log.
+features:
+  bot_user:
+    display_name: ScopeGuard
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - incoming-webhook   # alerts and approval cards are posted through one channel webhook
+settings:
+  interactivity:
+    is_enabled: true
+    request_url: https://SCOPEGUARD_HOST/slack/actions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
