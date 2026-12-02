@@ -18,7 +18,7 @@ from . import engine as eng
 from .classify import LEVELS, glob_match
 from .db import Agent, Alert, ApiKey, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 from .gateway import get_db, upstream_allowed
-from .policy import pair
+from .policy import Access, pair
 from .sweeper import sweep
 
 router = APIRouter(prefix="/v1")
@@ -40,7 +40,6 @@ PERMISSIONS = [
     ("POST", "/v1/agents/{agent_id}/quarantine", {"admin", "compliance", "analyst"}),
     ("POST", "/v1/agents/{agent_id}/release", {"admin", "compliance"}),
     ("POST", "/v1/shadow-ai/", {"admin", "compliance", "analyst"}),
-    ("POST", "/v1/rag/filter", {"admin", "compliance", "analyst"}),
 ]
 
 
@@ -129,6 +128,7 @@ class TenantPatch(BaseModel):
     slack_webhook: str | None = None
     slack_signing_secret: str | None = None
     llm_mode: str | None = None
+    internal_domains: list[str] | None = None
     changed_by: str = "admin"
 
     @field_validator("mode")
@@ -150,7 +150,7 @@ class TenantPatch(BaseModel):
 def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
             "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
-            "llm_mode": t.llm_mode}
+            "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or []}
 
 
 @router.patch("/tenant")
@@ -516,7 +516,8 @@ def patch_alert(alert_id: str, body: AlertPatch, t: Tenant = Depends(admin_tenan
 
 # ---------------------------------------------------------------- approvals (wall crossings)
 def approval_out(a: Approval) -> dict:
-    return {"id": a.id, "task_id": a.task_id, "agent_id": a.agent_id, "groups": [a.group_a, a.group_b],
+    return {"id": a.id, "kind": a.kind, "summary": a.summary, "task_id": a.task_id, "agent_id": a.agent_id,
+            "groups": [a.group_a, a.group_b], "used": a.used_at is not None,
             "resource_uri": a.resource_uri, "status": a.status, "decided_by": a.decided_by, "reason": a.reason,
             "requested_at": audit.iso(a.requested_at),
             "expires_at": audit.iso(a.expires_at) if a.expires_at else None}
@@ -737,3 +738,117 @@ def compliance_report(t: Tenant = Depends(admin_tenant), db: Session = Depends(g
     from .compliance import build_pack, pack_markdown
     r = build_pack(db, t, framework)
     return PlainTextResponse(pack_markdown(r), media_type="text/markdown") if format == "md" else r
+
+
+# ---------------------------------------------------------------- restricted / watch list
+class TermIn(BaseModel):
+    term: str = Field(min_length=2)
+    kind: str = "company"
+    group: str
+    mnpi: bool = True
+    expires_at: datetime | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def _kind(cls, v):
+        if v not in ("ticker", "company", "deal_code", "person"):
+            raise ValueError("kind must be ticker, company, deal_code or person")
+        return v
+
+
+@router.post("/restricted-list")
+def add_terms(body: list[TermIn], t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Bulk add. Typical: compliance uploads today's restricted list each morning."""
+    from .db import RestrictedTerm
+    rows = [RestrictedTerm(tenant_id=t.id, added_by=db.info.get("via_key", "admin"),
+                           **{**x.model_dump(), "expires_at": x.expires_at.replace(tzinfo=None) if x.expires_at else None})
+            for x in body]
+    db.add_all(rows)
+    db.commit()
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "restricted_list/add",
+                     {"terms": [{"term": r.term, "kind": r.kind, "group": r.group, "mnpi": r.mnpi} for r in rows]})
+    return [{"id": r.id, "term": r.term, "group": r.group} for r in rows]
+
+
+@router.get("/restricted-list")
+def list_terms(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from .db import RestrictedTerm
+    return [{"id": r.id, "term": r.term, "kind": r.kind, "group": r.group, "mnpi": r.mnpi,
+             "expires_at": audit.iso(r.expires_at) if r.expires_at else None}
+            for r in db.execute(select(RestrictedTerm).where(RestrictedTerm.tenant_id == t.id)).scalars()]
+
+
+@router.delete("/restricted-list/{term_id}")
+def remove_term(term_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from .db import RestrictedTerm
+    r = owned(db, RestrictedTerm, term_id, t)
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "restricted_list/remove", {"term": r.term})
+    db.delete(r)
+    db.commit()
+    return {"removed": term_id}
+
+
+# ---------------------------------------------------------------- permission-aware RAG
+class Chunk(BaseModel):
+    id: str
+    uri: str                      # where the chunk came from, e.g. gdrive://Deals/Atlas/memo.pdf#p3
+    text: str | None = None       # optional: lets ScopeGuard check restricted-list names in the chunk
+    groups: list[str] = Field(default_factory=list)
+    sensitivity: str | None = None
+
+
+class RagIn(BaseModel):
+    task_id: str | None = None
+    chunks: list[Chunk] = Field(max_length=500)
+
+
+@router.post("/rag/filter")
+def rag_filter(body: RagIn, agent: Agent = Depends(agent_auth), db: Session = Depends(get_db)):
+    """Closes leak path 6 (RAG): the vector store returns top-k chunks from everything it
+    indexed; ScopeGuard keeps only those this agent may read *for this task*, before
+    they reach the model. Same checks as a direct read: scope, ceiling, walls (path,
+    chunk tags and restricted-list names in the text), taint, post-task.
+
+    Chunks are evaluated in order, so the taint set grows as chunks are admitted:
+    if chunk 1 is own-book and chunk 2 is partner data behind a wall, chunk 2 is dropped.
+    Budget is not charged per chunk (top-k would exhaust it); one audit entry per call.
+    """
+    from .classify import RANK as _RANK
+    from .policy import evaluate as _evaluate
+    tenant = db.get(Tenant, agent.tenant_id)
+    task, conf = eng.find_task(db, agent, body.task_id)
+    kept, dropped = [], []
+    now = utcnow()
+    tv = eng.task_view(task) if task else None
+    bars, appr, owners = eng.barriers_for(db, tenant.id), eng.approved_crossings(db, task, now), eng.owner_groups(db, agent)
+    for c in body.chunks:
+        res = eng.resolve_resource(db, tenant, c.uri)
+        rl = eng.scan_restricted(db, tenant, c.text or "")
+        groups = sorted(set(res.groups) | set(c.groups) | set(rl.groups))
+        sens = max([res.sensitivity] + ([c.sensitivity] if c.sensitivity in _RANK else []) +
+                   (["restricted"] if rl.mnpi else []), key=lambda x: _RANK[x])
+        if tv is not None:
+            tv.reads_so_far = 0  # budget not applied per chunk
+        d = _evaluate(now=now, mode="enforce", approvals_enabled=False, agent_status=agent.status, owner_group=owners,
+                      task=tv, access=Access(action="read", uri=c.uri, sensitivity=sens, groups=groups),
+                      barriers=bars, approved=appr)
+        if d.action == "allow":
+            kept.append(c.id)
+            if tv is not None:
+                tv.touched_groups = sorted(set(tv.touched_groups) | set(groups))
+            if task is not None and rl.mnpi:
+                task.mnpi = True
+        else:
+            dropped.append({"id": c.id, "uri": c.uri, "reasons": d.reasons})
+    if task is not None and tv is not None:
+        task.touched_groups = tv.touched_groups
+        db.commit()
+    enforce = tenant.mode == "enforce"
+    reasons = sorted({r for x in dropped for r in x["reasons"]})
+    ev = eng.record(db, tenant, agent, task, action="rag/filter", uri=f"rag://{len(body.chunks)}-chunks",
+                    decision=("deny" if enforce else "flag") if dropped else "allow", reasons=reasons, res=None,
+                    confidence=conf, severity="medium", source="sdk",
+                    detail={"kept": kept, "dropped": dropped})
+    # Monitor mode: report what would be dropped but return everything.
+    allowed = kept if enforce else [c.id for c in body.chunks]
+    return {"allowed": allowed, "dropped": dropped, "mode": tenant.mode, "event_seq": ev.seq}

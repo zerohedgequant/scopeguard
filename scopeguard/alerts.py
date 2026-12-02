@@ -39,6 +39,9 @@ EXPLAIN = {
     "quarantined": "The agent is quarantined; every call is denied until a human clears it.",
     "pii_redacted": "Personal data in a prompt was replaced with placeholders before it reached the model.",
     "pii_sent": "Personal data was sent to a model provider unredacted (LLM proxy mode is off).",
+    "mnpi_egress": "The task has read material non-public information, so nothing may leave the firm or reach a trading tool.",
+    "action_approval": "This tool call is marked high-risk and needs a named human's approval before it runs.",
+    "mnpi_in_prompt": "A restricted-list term (deal code, company or ticker) appeared in a prompt to an AI model.",
     "crossing_denied": "Compliance already denied this crossing for this task.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
 }
@@ -97,8 +100,12 @@ def post_slack(tenant: Tenant, payload: dict) -> None:
 
 def approval_blocks(approval, agent_name: str, purpose: str) -> dict:
     """Slack message with Approve / Deny buttons (handled by POST /slack/actions)."""
-    text = (f":construction: *Information barrier: approval needed*\nAgent *{agent_name}* (task: {purpose}) wants "
-            f"`{approval.resource_uri}`, which would mix *{approval.group_a}* and *{approval.group_b}*.")
+    if getattr(approval, "kind", "wall") == "action":
+        text = (f":warning: *High-risk action: approval needed*\nAgent *{agent_name}* (task: {purpose}) wants to run "
+                f"`{approval.summary}`. Approval covers this exact call, once.")
+    else:
+        text = (f":construction: *Information barrier: approval needed*\nAgent *{agent_name}* (task: {purpose}) "
+                f"wants `{approval.resource_uri}`, which would mix *{approval.group_a}* and *{approval.group_b}*.")
     return {"text": text, "blocks": [
         {"type": "section", "text": {"type": "mrkdwn", "text": text}},
         {"type": "actions", "elements": [

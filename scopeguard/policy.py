@@ -28,7 +28,10 @@ SEVERITY = {
     "external_destination": "critical",
     "volume_exceeded": "medium",
     "wall_crossing": "critical",
+    "mnpi_egress": "critical",
+    "action_approval": "medium",
 }
+APPROVABLE = {"wall_crossing", "action_approval"}
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 
 
@@ -43,6 +46,7 @@ class TaskView:
     max_reads: int
     reads_so_far: int
     touched_groups: list[str]
+    mnpi: bool = False
 
 
 @dataclass
@@ -52,6 +56,10 @@ class Access:
     sensitivity: str
     groups: list[str] = field(default_factory=list)
     destination: str | None = None
+    trading: bool = False           # the tool places orders or feeds a trading system
+    needs_approval: bool = False    # the tool_map marks this call as high-risk
+    approved: bool = False          # a human already approved exactly this call
+    internal_domains: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -153,16 +161,25 @@ def evaluate(*, now: datetime, mode: str, approvals_enabled: bool, agent_status:
     crossing = wall_crossing(owner_group, task, access, barriers, approved)
     if crossing:
         reasons.append("wall_crossing")
+    # MNPI: once a task has read inside information, nothing may leave the firm or reach a trading tool.
+    if task.mnpi and (access.trading or (access.action == "send" and not (
+            access.destination and domain_allowed(access.destination, access.internal_domains)))):
+        reasons.append("mnpi_egress")
+    if access.needs_approval and not access.approved:
+        reasons.append("action_approval")
 
     new_groups = sorted(set(access.groups) - set(task.touched_groups))
     if not reasons:
         return Decision("allow", [], None, new_groups)
     if mode != "enforce":
         # Monitor mode never blocks; that is the promise that gets a pilot installed.
+        # The one exception is an approval step the firm configured explicitly on a tool.
+        if "action_approval" in reasons and approvals_enabled:
+            return Decision("approve_required", reasons, crossing, new_groups)
         return Decision("flag", reasons, crossing, new_groups)
-    # A wall crossing on its own can be legitimate (compliance can clear it), so ask.
-    # Anything else wrong (out of scope, too sensitive, task over) is a plain deny:
-    # we do not want a prompt-injected agent to page compliance for approval.
-    if reasons == ["wall_crossing"] and approvals_enabled:
+    # A wall crossing or a high-risk action on its own can be legitimate, so ask a human.
+    # Anything else wrong (out of scope, too sensitive, task over, MNPI egress) is a plain
+    # deny: we do not want a prompt-injected agent to page compliance for approval.
+    if set(reasons) <= APPROVABLE and approvals_enabled:
         return Decision("approve_required", reasons, crossing, new_groups)
     return Decision("deny", reasons, crossing, new_groups)

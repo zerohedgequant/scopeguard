@@ -16,7 +16,7 @@ def test_initialize_records_inventory_and_passes_session(env):
 
 def test_tools_list_passes_through(env):
     a = env.agent()
-    assert len(env.mcp(a["agent_key"], "tools/list")["result"]["tools"]) == 6
+    assert len(env.mcp(a["agent_key"], "tools/list")["result"]["tools"]) == 9
 
 
 def test_bad_key_rejected(env):

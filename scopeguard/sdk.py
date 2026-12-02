@@ -76,6 +76,14 @@ class Agent(_Client):
         return self._post("/v1/decide", {"action": action, "resource_uri": uri, "task_id": task_id,
                                          "destination": destination, "tool": tool})
 
+    def filter_chunks(self, chunks: list[dict], task: Task | str | None = None) -> list[dict]:
+        """Keep only retrieved chunks this agent may read for this task.
+        Each chunk: {"id", "uri", "text"?, "groups"?, "sensitivity"?}."""
+        tid = task.id if isinstance(task, Task) else task
+        r = self._post("/v1/rag/filter", {"task_id": tid, "chunks": chunks})
+        ok = set(r["allowed"])
+        return [c for c in chunks if c["id"] in ok]
+
     def guard(self, action: str, uri: str, task: Task | str | None = None, destination_arg: str | None = None):
         """Decorator: ask ScopeGuard before the function runs; raise Blocked unless allowed/flagged.
 
