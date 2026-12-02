@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "scopeguard.fullname" . }}
+  labels: {{- include "scopeguard.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy: {type: Recreate}   # never two writers on one audit chain
+  selector:
+    matchLabels: {{- include "scopeguard.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "scopeguard.selector" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: scopeguard
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - {name: http, containerPort: 8080}
+          env:
+            - {name: SCOPEGUARD_UPSTREAM_ALLOWLIST, value: {{ .Values.upstreamAllowlist | quote }}}
+            - {name: SCOPEGUARD_SWEEP_SECONDS, value: {{ .Values.sweepSeconds | quote }}}
+            - {name: SCOPEGUARD_NER, value: {{ .Values.nerMode | quote }}}
+            {{- if .Values.database.existingSecret }}
+            - name: SCOPEGUARD_DB_URL
+              valueFrom: {secretKeyRef: {name: {{ .Values.database.existingSecret }}, key: SCOPEGUARD_DB_URL}}
+            {{- else }}
+            - {name: SCOPEGUARD_DB_URL, value: "sqlite:////data/scopeguard.db"}
+            {{- end }}
+            {{- range $k, $v := .Values.extraEnv }}
+            - {name: {{ $k }}, value: {{ $v | quote }}}
+            {{- end }}
+          {{- if .Values.secretEnvFrom }}
+          envFrom:
+            - secretRef: {name: {{ .Values.secretEnvFrom }}}
+          {{- end }}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 20
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          {{- if and .Values.persistence.enabled (not .Values.database.existingSecret) }}
+          persistentVolumeClaim: {claimName: {{ include "scopeguard.fullname" . }}}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

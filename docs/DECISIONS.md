@@ -62,6 +62,15 @@ The `/slack/actions` endpoint must be reachable from Slack, so anyone can reach 
 ## 20. Additive auto-migration instead of Alembic (for now)
 Every schema change so far adds a column. On startup, missing columns are added with their defaults. Renames or drops will need Alembic.
 
+## 21. Regulation packs summarise themes and never quote clauses
+Each pack lists control *themes* in plain words and fills them from live data. Clause numbers appear only where we are sure (DPDP Act s.8(2), s.8(5)). Quoting a regulation wrongly in an evidence report is worse than not quoting it, so every pack says to check against the current text. A "gap" status is deliberate and useful: it tells the CCO what to evidence elsewhere.
+
+## 22. SCIM, not an Okta/Entra API client
+With SCIM the IdP pushes changes to us the moment HR acts. Polling would leave a leaver's agents running for hours, and it would need us to hold read credentials to the directory. SCIM keys get their own role and can't call anything else.
+
+## 23. Helm chart: one writer, keep the volume
+The chart pins one replica with a `Recreate` rollout and marks the PVC `keep`. Availability matters less than never forking or deleting the audit chain. Scaling out means moving to Postgres with row locks first.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.

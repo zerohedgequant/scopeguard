@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import quote, urlparse
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import audit
@@ -145,6 +145,20 @@ def task_view(t: Task) -> TaskView:
                     list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups))
 
 
+def owner_groups(db: Session, agent: Agent) -> list[str]:
+    """The owner's groups: the one typed in at registration plus any synced from the directory."""
+    from .db import DirGroup, Person
+    groups = {agent.owner_group} if agent.owner_group else set()
+    person = db.execute(select(Person).where(Person.tenant_id == agent.tenant_id,
+                                             func.lower(Person.user_name) == agent.owner_email.lower())
+                        ).scalar_one_or_none()
+    if person:
+        for g in db.execute(select(DirGroup).where(DirGroup.tenant_id == agent.tenant_id)).scalars():
+            if person.id in (g.members or []):
+                groups.add(g.display_name)
+    return sorted(groups)
+
+
 def barriers_for(db: Session, tenant_id: str) -> set[tuple[str, str]]:
     return {pair(b.group_a, b.group_b) for b in
             db.execute(select(Barrier).where(Barrier.tenant_id == tenant_id)).scalars()}
@@ -165,7 +179,7 @@ def check(db: Session, tenant: Tenant, agent: Agent, task: Task | None, action: 
     res = resolve_resource(db, tenant, uri)
     access = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=res.groups, destination=destination)
     d = evaluate(now=now, mode=tenant.mode, approvals_enabled=tenant.approvals_enabled,
-                 agent_status=agent.status, owner_group=agent.owner_group,
+                 agent_status=agent.status, owner_group=owner_groups(db, agent),
                  task=task_view(task) if task else None, access=access,
                  barriers=barriers_for(db, tenant.id), approved=approved_crossings(db, task, now))
     if d.action == "approve_required" and d.crossing and task is not None:

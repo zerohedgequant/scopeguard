@@ -1,0 +1,9 @@
+ScopeGuard is starting in namespace {{ .Release.Namespace }}.
+
+1. Create the first tenant (prints the admin key once):
+   kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "scopeguard.fullname" . }} -- python -m scopeguard init-tenant --name "Your NBFC"
+
+2. Point agents' MCP clients at:
+   http://{{ include "scopeguard.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/mcp
+
+3. Publish the audit-chain head daily (GET /v1/audit/head) somewhere the cluster admins cannot edit.

@@ -25,8 +25,8 @@ router = APIRouter(prefix="/v1")
 
 
 # ---------------------------------------------------------------- auth + roles
-ROLES = ("admin", "compliance", "analyst", "auditor")
-ALL = set(ROLES)
+ROLES = ("admin", "compliance", "analyst", "auditor", "scim")
+ALL = {"admin", "compliance", "analyst", "auditor"}  # "scim" keys may only call /scim/v2
 # First match wins: (HTTP method, route path prefix, roles allowed). Anything unlisted is admin-only.
 # Read this table to know exactly who can do what.
 PERMISSIONS = [
@@ -45,6 +45,8 @@ PERMISSIONS = [
 
 
 def allowed_roles(method: str, path: str) -> set[str]:
+    if path.startswith("/scim/"):
+        return {"admin", "scim"}
     for m, prefix, roles in PERMISSIONS:
         if m == method and path.startswith(prefix):
             return roles
@@ -725,3 +727,13 @@ async def slack_actions(request: Request, db: Session = Depends(get_db)):
     return {"replace_original": True,
             "text": f"{'✅ Approved for 1 hour' if status == 'approved' else '⛔ Denied'} by @{user}: "
                     f"{approval.group_a} ⟷ {approval.group_b} for `{approval.resource_uri}`"}
+
+
+@router.get("/reports/compliance")
+def compliance_report(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+                      framework: str = Query("all", pattern="^(all|rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001)$"),
+                      format: str = Query("json", pattern="^(json|md)$")):
+    """Evidence mapped to RBI IT governance, RBI IT outsourcing, DPDP, SEBI CSCRF or ISO/IEC 42001."""
+    from .compliance import build_pack, pack_markdown
+    r = build_pack(db, t, framework)
+    return PlainTextResponse(pack_markdown(r), media_type="text/markdown") if format == "md" else r

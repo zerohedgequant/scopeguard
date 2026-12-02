@@ -10,3 +10,11 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check --select F,E9 scopeguard tests demo
       - run: pytest -q
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/scopeguard
+      - run: helm template t deploy/helm/scopeguard > /dev/null
+      - run: helm template t deploy/helm/scopeguard --set database.existingSecret=db --set ingress.enabled=true --set networkPolicy.egressCIDRs={10.0.0.0/8} > /dev/null

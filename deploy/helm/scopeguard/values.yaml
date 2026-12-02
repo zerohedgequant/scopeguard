@@ -1,0 +1,65 @@
+# ScopeGuard runs inside your cluster. Nothing leaves it unless you configure
+# an outbound LLM provider or a Slack webhook.
+
+image:
+  repository: ghcr.io/zerohedgequant/scopeguard   # build from the repo Dockerfile and push to your registry
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# One replica: the audit hash chain is appended by a single writer.
+# (Postgres + SELECT ... FOR UPDATE is the path to more replicas.)
+replicaCount: 1
+
+# MCP tool servers the gateway may forward to (comma-separated host names).
+upstreamAllowlist: "loans-mcp.lending.svc.cluster.local"
+sweepSeconds: 60
+nerMode: auto   # auto | rules | off
+
+database:
+  # Leave empty to use SQLite on the persistent volume below.
+  # Otherwise name an existing Secret holding key SCOPEGUARD_DB_URL (postgresql+psycopg://...).
+  existingSecret: ""
+
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClass: ""
+
+# Existing Secret with optional keys: SCOPEGUARD_BOOTSTRAP_TOKEN, SCOPEGUARD_OPENAI_API_KEY,
+# SCOPEGUARD_ANTHROPIC_API_KEY. Never put these in values.yaml.
+secretEnvFrom: ""
+
+extraEnv: {}
+  # SCOPEGUARD_OPENAI_BASE_URL: https://api.openai.com/v1
+
+service:
+  type: ClusterIP
+  port: 8080
+
+ingress:
+  enabled: false
+  className: ""
+  host: scopeguard.internal.example
+  tls: []
+
+networkPolicy:
+  # Restrict who may call the gateway and where it may connect.
+  enabled: true
+  allowFromNamespaces: []        # e.g. ["agents", "lending"]; empty = same namespace only
+  egressCIDRs: []                # extra CIDRs the gateway may reach (LLM provider, Slack); DNS is always allowed
+  egressNamespaces: []           # namespaces hosting MCP tool servers / Postgres
+
+resources:
+  requests: {cpu: 100m, memory: 256Mi}
+  limits: {memory: 1Gi}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  fsGroup: 10001
+  seccompProfile: {type: RuntimeDefault}
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: ["ALL"]}

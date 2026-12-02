@@ -74,6 +74,31 @@ class ApiKey(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
+class Person(Base):
+    """A staff member pushed by the identity provider over SCIM (Okta, Microsoft Entra ID)."""
+
+    __tablename__ = "people"
+    __table_args__ = (UniqueConstraint("tenant_id", "user_name"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("usr"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    external_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    user_name: Mapped[str] = mapped_column(String)  # usually the email / UPN
+    display_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class DirGroup(Base):
+    """A directory group; its display name is what barriers and owner groups refer to."""
+
+    __tablename__ = "dir_groups"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("grp"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    external_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    display_name: Mapped[str] = mapped_column(String)
+    members: Mapped[list] = mapped_column(JSON, default=list)  # Person ids
+
+
 class Agent(Base):
     __tablename__ = "agents"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("agt"))

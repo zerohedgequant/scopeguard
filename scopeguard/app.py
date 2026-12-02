@@ -54,6 +54,8 @@ def create_app(db_url: str | None = None, sweep_seconds: float | None = None,
     app.include_router(gw_router)
     app.include_router(llm_router)
     app.include_router(slack_router)
+    from .scim import router as scim_router
+    app.include_router(scim_router)
 
     @app.get("/health")
     def health():
