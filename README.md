@@ -155,6 +155,10 @@ with admin.task(agent_id, purpose="TCK-88", scopes=["loans://LN-1042/**"],
     def read_loan(loan_id): ...
 ```
 
+## Go-to-market kit
+
+Outreach emails, a partner pitch, contract starter drafts (lawyer review needed), a security-assurance roadmap, the Slack app manifest and a landing page are in [docs/gtm/](docs/gtm/README.md).
+
 ## Layout
 
 ```
