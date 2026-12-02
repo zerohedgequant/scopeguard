@@ -25,7 +25,7 @@ SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 4, "critical": 6}
 SENSITIVITY_WEIGHT = {"public": 0.5, "internal": 1, "confidential": 2, "restricted": 3}
 ALERT_THRESHOLD = 4
 ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vulnerable_component",
-                "unverified_server"}
+                "unverified_server", "patch_tripwire"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -46,6 +46,8 @@ EXPLAIN = {
     "crossing_denied": "Compliance already denied this crossing for this task.",
     "vulnerable_component": "The MCP server's reported version is covered by a known advisory; upgrade it.",
     "unverified_server": "The MCP server is not in the trust registry, or this version has not been vetted.",
+    "virtual_patch": "The call matches a virtual patch: a known-bad pattern blocked until the server is fixed.",
+    "patch_tripwire": "A virtual patch blocked unusually many calls in an hour; check it is not too broad.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
 }
 

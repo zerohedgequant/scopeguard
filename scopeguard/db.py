@@ -334,6 +334,37 @@ class TrustedServer(Base):
     added_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class VirtualPatch(Base):
+    """A restrict-only rule that blocks (or flags) a known-bad call pattern until the real fix ships.
+
+    Life cycle: draft -> shadow (log what it would block) -> active (block) -> retired.
+    Active patches always carry an expiry so a forgotten patch cannot block forever.
+    """
+
+    __tablename__ = "virtual_patches"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("vp"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String)
+    description: Mapped[str] = mapped_column(Text, default="")
+    advisory_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    source: Mapped[str] = mapped_column(String, default="manual")  # manual | advisory | llm
+    match: Mapped[dict] = mapped_column(JSON, default=dict)
+    effect: Mapped[str] = mapped_column(String, default="deny")  # deny | flag
+    state: Mapped[str] = mapped_column(String, default="draft")  # draft | shadow | active | retired
+    on_trip: Mapped[str] = mapped_column(String, default="alert")  # alert | rollback
+    max_blocks_per_hour: Mapped[int] = mapped_column(Integer, default=100)
+    window_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    window_blocks: Mapped[int] = mapped_column(Integer, default=0)
+    blocks: Mapped[int] = mapped_column(Integer, default=0)
+    shadow_hits: Mapped[int] = mapped_column(Integer, default=0)
+    last_replay: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    replayed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    tripped_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[str] = mapped_column(String, default="admin")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 def make_engine(url: str | None = None):
     url = url or os.environ.get("SCOPEGUARD_DB_URL", "sqlite:///./scopeguard.db")
     kwargs = {}

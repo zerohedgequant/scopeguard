@@ -17,6 +17,8 @@ dev = ["pytest>=8", "ruff>=0.6"]
 postgres = ["psycopg[binary]>=3.2"]
 # then: python -m spacy download en_core_web_sm   (or en_core_web_lg for better recall)
 ner = ["presidio-analyzer>=2.2"]
+# optional: let a Claude model draft virtual patches from advisories (set SCOPEGUARD_DRAFT_MODEL)
+drafter = ["anthropic>=2.16"]
 
 [build-system]
 requires = ["setuptools>=69"]

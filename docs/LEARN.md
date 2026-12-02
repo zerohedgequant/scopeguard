@@ -137,6 +137,25 @@ Versions are compared as versions, not as text. As text, "1.10.0" < "1.4.3" beca
 20. Why does the gateway ignore an `X-ScopeGuard-Redteam` header that names another agent's red-team task, instead of honouring it?
 21. Suppose dry runs did *not* count allowed reads against the task. What would the `read_budget` probe report, and would that be true about production?
 
+## 10. Virtual patches
+
+**Intuition.** A virtual patch is a temporary speed breaker in front of a known pothole. It doesn't repair the road (the vendor fix does that). It has to be narrow, so it doesn't close the whole street, and it has an end date, so nobody forgets it's there.
+
+Concrete example with the demo advisory (search_borrowers before 1.4.3 ignores the branch filter):
+- Draft: `{"server": "lender-loans-mcp", "server_versions": "<1.4.3", "tool": "search_borrowers"}`.
+- Replay over 30 days: 40 matching calls, 38 of them allowed back then. Those 38 are what activating would newly block, so read the sample before switching it on.
+- Shadow for a day: `shadow_hits` climbs and nothing is blocked.
+- Active with `ttl_days: 7`. After the server is upgraded to 1.4.3, the `server_versions` check stops matching on its own, even before the patch expires.
+
+**Why nested quantifiers are banned.** Take `(a+)+$` against "aaaaaaaaaaaaaaaaaaaaaaaa!". The engine tries every way of splitting the a's between the inner and outer `+` before giving up. That's about 2^n attempts: 24 a's means roughly 16 million.
+
+**Another way to see it.** In trading terms, shadow mode is paper trading the rule, replay is a backtest, and the tripwire is a kill switch. The kill switch's default action differs depending on who wrote the strategy.
+
+**Exercises**
+22. A patch has `{"tool": "get_loan", "arg": "loan_id", "pattern": "^LN-1042$"}`. Replay sees the URI `loans://LN-1042/record`. Walk through `matches()`: which subject finally matches?
+23. Why is `{"tool": "*"}` rejected, but `{"server": "lender-loans-mcp", "tool": "*"}` accepted?
+24. An attacker knows a patch blocks their exploit and that `on_trip` is `rollback` with `max_blocks_per_hour: 100`. What do they do, and why does a human-written patch default to `alert`?
+
 ## Build exercises (real code changes)
 
 - **A.** Add an `ifsc`-only rule: content that holds only IFSC codes should stay `internal`. Write the test first.
@@ -167,3 +186,6 @@ Versions are compared as versions, not as text. As text, "1.10.0" < "1.4.3" beca
 19. No. 1.10.0 ≥ 1.4.3, so the `fixed` event has switched it off. As strings, "1.10.0" < "1.4.3", which would wrongly call it affected. That's why `in_ranges` parses with `packaging.version`.
 20. If any red-team task id worked, a hijacked agent could copy one and test its attacks with no alerts and no forwarding, then use only the ones that pass. Tying the header to the same agent's own open red-team task means only the operator who opened the run can create one.
 21. All three reads would be allowed, so the report would say MISSED. That would be false: in production the third read is denied. A drill that doesn't count steps can't test a step limit.
+22. With no arguments stored, `matches()` builds subjects: the whole decoded URI `loans://LN-1042/record` (no match, because `^` needs "LN" at the start), then the segments `LN-1042` (match) and `record`. One match is enough.
+23. The first blocks every tool on every server: that's an outage, not a patch, and stopping an agent is what quarantine is for. The second is scoped to one server, which is the classic shield for "this server version is vulnerable, take it offline until it's upgraded".
+24. They send 101 exploit attempts in an hour. The 101st trips the wire, rollback drops the patch to shadow, and attempt 102 goes through. With `alert`, the patch keeps blocking and a human is paged, so flooding only makes more noise.

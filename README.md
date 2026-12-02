@@ -24,7 +24,7 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | Evidence | `GET /v1/reports/export?format=md|csv|json` returns chain status, walls, approvals, contracts, alerts and decisions. |
 | Alerts | Risk score = severity × sensitivity × binding confidence, deduped over 15 min, optionally sent to a Slack webhook. |
 | Modes | `monitor` (flag only, for the pilot) or `enforce` (block). |
-| Inventory | Server and client name and version from the MCP `initialize` handshake, which later feeds patch-lag work. |
+| Inventory | Server and client name and version from the MCP `initialize` handshake, matched against advisories and the trust registry. |
 
 | **LLM proxy** | An OpenAI/Anthropic-compatible endpoint. Aadhaar, PAN, account numbers, card, phone and email become `<PAN_1>`-style placeholders before the prompt leaves, and the reply gets the real values back (streaming too). Provider keys stay on ScopeGuard. |
 | **Shadow AI scan** | An offline scan of Google Workspace / Microsoft 365 OAuth grants. It lists every AI app that can reach company data, how far it reaches, and who connected it. |
@@ -88,6 +88,24 @@ curl          $SG/v1/exposures      -H "Authorization: Bearer $ADMIN"
 
 Advisories use the OSV format (GitHub, npm and PyPI feeds import as-is). On every MCP `initialize`, the server's name and version are checked against both: a covered version raises a `vulnerable_component` alert, an unknown or unvetted server raises `unverified_server`. To refuse unverified servers outright, set `block_unverified_servers` in enforce mode. Both demo feeds are synthetic.
 
+## Virtual patches (patch-lag shielding)
+
+An advisory says the MCP server you run is vulnerable, and the vendor fix will take weeks to get through change control. A virtual patch blocks the exploit path at the gateway meanwhile.
+
+```bash
+curl -X POST $SG/v1/patches/from-advisory -d '{"advisory_id": "SGA-DEMO-2026-0001", "tool": "search_borrowers"}'  # draft
+curl -X POST $SG/v1/patches/vp_.../replay                                  # what would it have blocked in the last 30 days?
+curl -X POST $SG/v1/patches/vp_.../state  -d '{"state": "shadow"}'         # log matches, block nothing
+curl -X POST $SG/v1/patches/vp_.../state  -d '{"state": "active", "ttl_days": 7}'
+curl         $SG/v1/patch-lag                                              # exposed vs shielded, days open
+```
+
+- Patches are **restrict-only**: they can deny or flag a call, never allow one.
+- Every patch must be narrow (a server, a tool or a URI glob), and regexes are checked for catastrophic backtracking.
+- A patch moves draft → shadow → active. Activation needs a replay in the last 24 hours, and an active patch always expires (30 days at most).
+- A **tripwire** fires when a patch blocks more than `max_blocks_per_hour`. It either pages a human (`on_trip: alert`) or steps the patch back to shadow (`rollback`).
+- With `use_model: true` and `SCOPEGUARD_DRAFT_MODEL` set, a Claude model proposes a narrower rule from the advisory text (`pip install ".[drafter]"`). Its answer goes through the same validator, lands as a draft with `on_trip: rollback`, and a person still replays and activates it.
+
 ## Run the demo (2 minutes)
 
 ```bash
@@ -150,6 +168,7 @@ scopeguard/
   alerts.py     scoring, dedupe, Slack
   redteam.py    assume-breach probe suite (dry runs) and its report
   advisories.py OSV advisory matching, exposures, MCP server trust registry
+  vpatch.py     virtual patches: validation, lifecycle, replay, tripwire, patch-lag
   sweeper.py    expiry and stale approvals
   report.py     evidence report
   llm_proxy.py  OpenAI/Anthropic-compatible proxy with PII tokenization

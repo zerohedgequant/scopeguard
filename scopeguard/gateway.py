@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from . import advisories as adv
 from . import engine as eng
+from . import vpatch
 from .classify import RANK, classify_text
 from .db import Asset, Tenant, utcnow
 from .policy import SEVERITY_RANK, Access, wall_crossing
@@ -183,6 +184,23 @@ def redteam_reply(db: Session, tenant: Tenant, agent, task, run, rpc_id, d, res,
     return rpc_error(rpc_id, code, f"ScopeGuard red-team dry run: {d.action}", verdict)
 
 
+def patch_block(db: Session, tenant: Tenant, agent, task, rpc_id, d, res, action, uri, dest, tool, confidence,
+                vp: vpatch.Verdict) -> JSONResponse:
+    p = vp.block
+    reasons = [r for r in d.reasons if r != "virtual_patch"] + ["virtual_patch"]
+    ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision="deny", reasons=reasons, res=res,
+                    confidence=confidence, severity="high", tool=tool, destination=dest,
+                    detail={**vp.detail, "patch_name": p.name, "advisory_id": p.advisory_id})
+    if vpatch.count_block(db, p):
+        eng.record(db, tenant, agent, None, action="virtual_patch", uri=f"patch://{p.id}", decision="flag",
+                   reasons=["patch_tripwire"], res=None, confidence=1.0, severity="high",
+                   detail={"patch": p.id, "blocks_last_hour": p.window_blocks, "on_trip": p.on_trip,
+                           "state_now": p.state})
+        eng.record_admin(db, tenant, "scopeguard", "patch/tripwire", {"patch": p.id, "state_now": p.state})
+    return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
+                     {"reasons": reasons, "virtual_patch": p.id, "event_seq": ev.seq})
+
+
 # ---------------------------------------------------------------- the endpoint
 @router.post("/mcp")
 @router.post("/mcp/{agent_key}")
@@ -217,6 +235,7 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
     params = rpc.get("params") or {}
     guarded = method in ("tools/call", "resources/read")
     task = confidence = d = res = None
+    vp_detail: dict = {}
     tool = action = uri = dest = None
     flags = eng.ToolFlags()
 
@@ -234,6 +253,17 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
         if run is not None:
             return redteam_reply(db, tenant, agent, task, run, rpc_id, d, res, action, uri, dest, tool, flags,
                                  confidence)
+        if method == "tools/call":
+            # Step 0: virtual patches. Restrict-only, and an operator switched each one on
+            # explicitly, so an active deny patch blocks in monitor mode too.
+            vp = vpatch.evaluate(db, tenant, agent, tool, args, uri)
+            if vp.block is not None:
+                return patch_block(db, tenant, agent, task, rpc_id, d, res, action, uri, dest, tool, confidence, vp)
+            if vp.flags:
+                d.reasons = d.reasons + ["virtual_patch"]
+                if d.action == "allow":
+                    d.action = "flag"
+            vp_detail = vp.detail
         if not d.proceeds:
             approval = None
             if d.action == "approve_required" and task is not None:
@@ -242,7 +272,7 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
                             reasons=d.reasons, res=res, confidence=confidence,
                             severity=d.severity(res.sensitivity), tool=tool, destination=dest,
                             detail={"crossing": list(d.crossing.groups) if d.crossing else None,
-                                    "approval_id": approval.id if approval else None})
+                                    "approval_id": approval.id if approval else None, **vp_detail})
             if approval:
                 what = "information barrier" if approval.kind == "wall" else "high-risk action"
                 return rpc_error(rpc_id, ERR_PENDING, f"Pending approval ({what})",
@@ -307,7 +337,7 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
                         tool=tool, destination=dest, nbytes=len(up.content),
                         snippet=cls.redacted_snippet if cls else None,
                         detail={"pii_counts": cls.counts if cls else {},
-                                "restricted_hits": rl.hits})
+                                "restricted_hits": rl.hits, **vp_detail})
         if withheld:
             return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
                              {"reasons": reasons, "event_seq": ev.seq})
