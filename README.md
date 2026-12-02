@@ -29,7 +29,10 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | **LLM proxy** | An OpenAI/Anthropic-compatible endpoint. Aadhaar, PAN, account numbers, card, phone and email become `<PAN_1>`-style placeholders before the prompt leaves, and the reply gets the real values back (streaming too). Provider keys stay on ScopeGuard. |
 | **Shadow AI scan** | An offline scan of Google Workspace / Microsoft 365 OAuth grants. It lists every AI app that can reach company data, how far it reaches, and who connected it. |
 
-Not in the MVP (see the blueprint): AI virtual patching, patch-lag defense, Presidio NER (so personal *names* are not redacted yet), LLM triage, SSO, Postgres RLS.
+| Name redaction | Personal names are tokenized in LLM prompts, using context rules (Borrower:, Smt., Dear …) plus Presidio NER when it is installed (`pip install ".[ner]"`). |
+| Role keys | `POST /v1/keys` issues admin, compliance, analyst and auditor keys. The full permission table is at the top of `api.py`, and every admin action records which key made it. |
+| Slack approvals | Wall-crossing requests post Approve and Deny buttons. `POST /slack/actions` verifies Slack's signature and rejects replays. |
+| Upgrades | Additive schema changes are applied automatically at startup, so existing data is kept. |
 
 ## LLM proxy (for firms that don't use MCP)
 

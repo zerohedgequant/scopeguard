@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     JSON,
+    inspect,
+    text,
     Boolean,
     DateTime,
     ForeignKey,
@@ -51,9 +53,25 @@ class Tenant(Base):
     default_sensitivity: Mapped[str] = mapped_column(String, default="internal")
     admin_key_hash: Mapped[str] = mapped_column(String, unique=True)
     slack_webhook: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Signing secret of the Slack app whose buttons call POST /slack/actions.
+    slack_signing_secret: Mapped[str | None] = mapped_column(String, nullable=True)
     # LLM proxy: tokenize (redact, restore in reply) | mask (redact, keep masked) | off (count only)
     llm_mode: Mapped[str] = mapped_column(String, default="tokenize")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ApiKey(Base):
+    """Named, role-scoped keys for people and tools, besides the tenant's bootstrap admin key."""
+
+    __tablename__ = "api_keys"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("key"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    name: Mapped[str] = mapped_column(String)  # who holds it, e.g. "cco@lender.in"
+    role: Mapped[str] = mapped_column(String)  # admin | compliance | analyst | auditor
+    key_hash: Mapped[str] = mapped_column(String, unique=True)
+    created_by: Mapped[str] = mapped_column(String)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class Agent(Base):
@@ -233,7 +251,36 @@ def make_engine(url: str | None = None):
         kwargs["connect_args"] = {"check_same_thread": False}
     engine = create_engine(url, **kwargs)
     Base.metadata.create_all(engine)
+    upgrade_schema(engine)
     return engine
+
+
+def upgrade_schema(engine) -> list[str]:
+    """Additive migrations: add any column the models have and the database lacks.
+
+    ScopeGuard runs as one container with one database, and every schema change
+    so far only adds a column. So instead of an Alembic history, compare the
+    models with the live tables at startup and ALTER TABLE ... ADD COLUMN for
+    what is missing, filling the model's default into existing rows. Renames or
+    drops would need a real migration tool; add Alembic when the first one does.
+    """
+    added = []
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in have:
+                    continue
+                ddl = f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'
+                conn.execute(text(ddl))
+                default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
+                if default is not None:
+                    conn.execute(text(f"UPDATE {table.name} SET {col.name} = :v"), {"v": default})
+                added.append(f"{table.name}.{col.name}")
+    return added
 
 
 def make_sessionmaker(engine):

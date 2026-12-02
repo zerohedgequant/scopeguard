@@ -200,6 +200,8 @@ def request_approval(db: Session, tenant: Tenant, agent: Agent, task: Task, d: D
     ap = Approval(tenant_id=tenant.id, task_id=task.id, agent_id=agent.id, group_a=a, group_b=b, resource_uri=uri)
     db.add(ap)
     db.commit()
+    from .alerts import approval_blocks, post_slack
+    post_slack(tenant, approval_blocks(ap, agent.name, task.purpose))
     return ap
 
 
@@ -225,5 +227,10 @@ def record(db: Session, tenant: Tenant, agent: Agent | None, task: Task | None, 
 
 def record_admin(db: Session, tenant: Tenant, actor: str, action: str, detail: dict,
                  task_id: str | None = None, agent_id: str | None = None) -> Event:
+    # "actor" is what the caller claims (e.g. decided_by in the body); "via_key"
+    # is the key that actually made the call, so a claimed name can be checked.
+    # The per-request DB session carries the authenticated key's name (set in api.admin_tenant).
+    if db.info.get("via_key"):
+        detail = {**detail, "via_key": db.info["via_key"]}
     return audit.append(db, tenant.id, kind="admin", source="api", actor=actor, action=action,
                         task_id=task_id, agent_id=agent_id, decision="recorded", detail=detail)
