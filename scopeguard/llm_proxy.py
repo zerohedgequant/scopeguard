@@ -194,13 +194,14 @@ async def llm(provider: str, path: str, request: Request, authorization: str | N
             return JSONResponse({"error": {"type": "scopeguard_blocked", "message":
                                            "Blocked by ScopeGuard: prompt mentions restricted-list names "
                                            f"({', '.join(rl.hits)})"}}, 403)
-    vault = Vault()
+    vault = Vault(regions=tenant.pii_regions)
     if tenant.llm_mode != "off":
         for f in p.prompt_fields:
             if f in body:
                 body[f] = redact_tree(body[f], vault, f if f == "system" else None)
     info = CallInfo(provider, str(body.get("model", "?")), bool(body.get("stream")), vault,
-                    hashlib.sha256(raw.encode()).hexdigest(), counts=dict(vault.counts) or _count_only(raw))
+                    hashlib.sha256(raw.encode()).hexdigest(),
+                    counts=dict(vault.counts) or _count_only(raw, tenant.pii_regions))
     info.level = max_level("internal", *(DETECTOR_LEVEL[k] for k in info.counts))
     decision = "redact" if vault.counts else "allow"
     restore = tenant.llm_mode == "tokenize"
@@ -247,9 +248,9 @@ async def llm(provider: str, path: str, request: Request, authorization: str | N
                              media_type=up.headers.get("content-type", "text/event-stream"))
 
 
-def _count_only(raw: str) -> dict:
+def _count_only(raw: str, regions=None) -> dict:
     """With llm_mode 'off' we still count what *would* have been redacted, for the audit log."""
-    v = Vault()
+    v = Vault(regions=regions)
     v.tokenize(raw)
     return dict(v.counts)
 

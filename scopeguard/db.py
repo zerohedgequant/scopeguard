@@ -61,6 +61,8 @@ class Tenant(Base):
     internal_domains: Mapped[list] = mapped_column(JSON, default=list)
     # Refuse MCP servers that are missing from the trust registry (enforce mode only).
     block_unverified_servers: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Which country PII packs run on content and prompts (detectors.REGIONS); NULL = India only.
+    pii_regions: Mapped[list | None] = mapped_column(JSON, nullable=True, default=lambda: ["in"])
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

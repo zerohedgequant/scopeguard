@@ -307,7 +307,7 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
 
     if guarded:
         text = response_text(msg)
-        cls = classify_text(text) if text else None
+        cls = classify_text(text, regions=tenant.pii_regions) if text else None
         final, reasons = d.action, list(d.reasons)
         if cls:
             sens = cls.sensitivity

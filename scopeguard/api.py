@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 from . import audit
 from . import engine as eng
 from .classify import LEVELS, glob_match
+from .compliance import PACKS
+from .detectors import DEFAULT_REGIONS, normalize_regions
 from .db import Agent, Alert, ApiKey, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 from .gateway import get_db, upstream_allowed
 from .policy import Access, pair
@@ -133,7 +135,16 @@ class TenantPatch(BaseModel):
     llm_mode: str | None = None
     internal_domains: list[str] | None = None
     block_unverified_servers: bool | None = None
+    pii_regions: list[str] | None = None
     changed_by: str = "admin"
+
+    @field_validator("pii_regions")
+    @classmethod
+    def _regions(cls, v):
+        if v is not None:
+            normalize_regions(v)  # raises on an unknown region
+            v = sorted({r.lower() for r in v})
+        return v
 
     @field_validator("mode")
     @classmethod
@@ -155,7 +166,8 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
             "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
             "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or [],
-            "block_unverified_servers": bool(t.block_unverified_servers)}
+            "block_unverified_servers": bool(t.block_unverified_servers),
+            "pii_regions": t.pii_regions or list(DEFAULT_REGIONS)}
 
 
 @router.patch("/tenant")
@@ -896,7 +908,7 @@ async def slack_actions(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/reports/compliance")
 def compliance_report(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
-                      framework: str = Query("all", pattern="^(all|rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001)$"),
+                      framework: str = Query("all", pattern="^(all|" + "|".join(PACKS) + ")$"),
                       format: str = Query("json", pattern="^(json|md)$")):
     """Evidence mapped to RBI IT governance, RBI IT outsourcing, DPDP, SEBI CSCRF or ISO/IEC 42001."""
     from .compliance import build_pack, pack_markdown
