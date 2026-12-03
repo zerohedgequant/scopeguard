@@ -6,7 +6,7 @@ IAM checks whether an agent *can* read something. ScopeGuard checks whether it *
 
 ScopeGuard sits between AI agents and their MCP tool servers as a self-hosted gateway. Every tool call is checked against a **Task Contract** (purpose, allowed scopes, sensitivity ceiling, allowed destinations, read budget, expiry) and against your **information barriers**. Each decision goes into a per-tenant **hash-chained audit log**.
 
-Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. It runs inside your own network, and no data leaves it.
+Built first for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties, with country packs for the US, UK, EU, Singapore and the UAE (see [docs/REGIONS.md](docs/REGIONS.md)). It runs inside your own network, and no data leaves it.
 
 ![dashboard](docs/dashboard.png)
 
@@ -32,7 +32,8 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | Name redaction | Personal names are tokenized in LLM prompts, using context rules (Borrower:, Smt., Dear …) plus Presidio NER when it is installed (`pip install ".[ner]"`). |
 | Role keys | `POST /v1/keys` issues admin, compliance, analyst and auditor keys. The full permission table is at the top of `api.py`, and every admin action records which key made it. |
 | Slack approvals | Wall-crossing requests post Approve and Deny buttons. `POST /slack/actions` verifies Slack's signature and rejects replays. |
-| Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
+| Country PII packs | `PATCH /v1/tenant {"pii_regions": ["in", "eu", "uk"]}` turns on national-ID detectors per market: SSN and ABA routing (US), NINO and NHS number (UK), DNI/NIE, NIR, codice fiscale, BSN (EU), NRIC (Singapore), Emirates ID (UAE). IBAN (mod 97), cards and `+country` phones are always on. Each ID is checked with its own check digit where it has one. |
+| Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|gdpr|eu-ai-act|soc2|hipaa|mas-airm|iso42001|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
 | Identity sync | SCIM 2.0 for Okta and Entra ID at `/scim/v2`. Directory groups drive walls, and a leaver's agents are quarantined automatically. See [docs/IDENTITY.md](docs/IDENTITY.md). |
 | Kubernetes | A hardened Helm chart in `deploy/helm/scopeguard`. See [docs/DEPLOY.md](docs/DEPLOY.md). |
 | Restricted list / MNPI | `POST /v1/restricted-list` takes tickers, companies, deal codes and people. A hit in content (not just the path) puts that content behind walls. Once a task has read MNPI, it can't send outside `internal_domains` or call a `trading` tool. Deal codes in LLM prompts are blocked. |

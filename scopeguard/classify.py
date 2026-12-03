@@ -2,7 +2,9 @@
 
 Layers, cheapest first (blueprint 4.5):
   1. Path rules set by the customer (a glob on the resource URI).
-  2. Pattern + checksum detectors on content (Aadhaar, PAN, card, IFSC, UPI, ...).
+  2. Pattern + checksum detectors on content (Aadhaar, PAN, card, IFSC, UPI, ...),
+     plus the country packs in detectors.py (SSN, NINO, IBAN, NRIC, Emirates ID ...)
+     for the regions a tenant turns on.
 NER (Presidio) and an LLM fallback are later layers, not in the MVP.
 
 Why checksums matter: a 12-digit number is not an Aadhaar. Loan account numbers,
@@ -15,6 +17,10 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
+
+from .detectors import COUNTRY_IDS, COUNTRY_PHONES, Detector, luhn_valid, normalize_regions
+
+__all__ = ["luhn_valid"]  # re-exported: tests and older code import it from here
 
 RANK = {"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
 LEVELS = list(RANK)
@@ -66,18 +72,6 @@ def verhoeff_check_digit(digits: str) -> str:
     return str(_INV[c])
 
 
-def luhn_valid(digits: str) -> bool:
-    total = 0
-    for i, ch in enumerate(reversed(digits)):
-        d = int(ch)
-        if i % 2 == 1:
-            d *= 2
-            if d > 9:
-                d -= 9
-        total += d
-    return total % 10 == 0
-
-
 # ---------------------------------------------------------------- detectors
 AADHAAR_RE = re.compile(r"(?<!\d)([2-9]\d{3})[ -]?(\d{4})[ -]?(\d{4})(?!\d)")
 # 4th letter of a PAN is the holder type: P person, C company, H HUF, F firm, ...
@@ -99,19 +93,46 @@ SECRET_RES = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
+
+
+def _rx(rx: re.Pattern, ok=lambda m: True, group: int = 0):
+    def find(text: str):
+        for m in rx.finditer(text):
+            if ok(m):
+                yield m.start(group), m.end(group)
+    return find
+
+
+def _find_secrets(text: str):
+    for rx in SECRET_RES:
+        for m in rx.finditer(text):
+            yield m.start(), m.end()
+
+
+def _card_ok(m: re.Match) -> bool:
+    digits = re.sub(r"\D", "", m.group())
+    return 13 <= len(digits) <= 19 and luhn_valid(digits)
+
+
+# Every detector, in priority order: when two overlap, the earlier one wins.
+# Secrets and checksummed IDs first, generic shapes (email, phone) last.
+DETECTORS: list[Detector] = [
+    Detector("secret", "global", "restricted", _find_secrets, "pattern"),
+    Detector("aadhaar", "in", "restricted",
+             _rx(AADHAAR_RE, lambda m: verhoeff_valid("".join(m.groups()))), "checksum"),
+    *COUNTRY_IDS,
+    Detector("account", "global", "confidential", _rx(ACCOUNT_RE, group=1), "context"),
+    Detector("card", "global", "restricted", _rx(CARD_RE, _card_ok), "checksum"),
+    Detector("pan", "in", "confidential", _rx(PAN_RE), "structure"),
+    Detector("ifsc", "in", "internal", _rx(IFSC_RE), "structure"),
+    Detector("email", "global", "confidential", _rx(EMAIL_RE), "pattern"),
+    Detector("upi", "in", "confidential", _rx(UPI_RE), "pattern"),
+    Detector("phone", "in", "confidential", _rx(PHONE_RE), "pattern"),
+    *COUNTRY_PHONES,
+]
+
 # What finding each detector produces, and how sensitive that makes the content.
-DETECTOR_LEVEL = {
-    "aadhaar": "restricted",
-    "card": "restricted",
-    "secret": "restricted",
-    "pan": "confidential",
-    "upi": "confidential",
-    "email": "confidential",
-    "phone": "confidential",
-    "account": "confidential",
-    "person": "confidential",
-    "ifsc": "internal",
-}
+DETECTOR_LEVEL = {d.kind: d.level for d in DETECTORS} | {"person": "confidential"}
 
 
 @dataclass
@@ -130,43 +151,28 @@ class Classification:
     redacted_snippet: str | None = None
 
 
-def find_pii(text: str, names: bool = False) -> list[Finding]:
+def find_pii(text: str, names: bool = False, regions=None) -> list[Finding]:
     """names=True adds personal-name detection (NER). It is off for access-time
     classification, where a name alone should not raise a file's sensitivity,
-    and on for the LLM proxy, where names must not reach the model."""
+    and on for the LLM proxy, where names must not reach the model.
+
+    regions: the tenant's pii_regions, e.g. ["in", "eu"]. None means India only
+    (the default for tenants created before regions existed). "global"
+    detectors (secrets, cards, IBAN, email, account numbers, +country phones)
+    always run."""
+    active = normalize_regions(regions)
     found: list[Finding] = []
     taken: list[tuple[int, int]] = []
 
-    def free(s: int, e: int) -> bool:
-        return all(e <= a or s >= b for a, b in taken)
-
     def add(kind: str, s: int, e: int) -> None:
-        if free(s, e):
+        if all(e <= a or s >= b for a, b in taken):
             found.append(Finding(kind, s, e))
             taken.append((s, e))
 
-    for rx in SECRET_RES:
-        for m in rx.finditer(text):
-            add("secret", m.start(), m.end())
-    for m in AADHAAR_RE.finditer(text):
-        if verhoeff_valid("".join(m.groups())):
-            add("aadhaar", m.start(), m.end())
-    for m in ACCOUNT_RE.finditer(text):
-        add("account", m.start(1), m.end(1))
-    for m in CARD_RE.finditer(text):
-        digits = re.sub(r"\D", "", m.group())
-        if 13 <= len(digits) <= 19 and luhn_valid(digits):
-            add("card", m.start(), m.end())
-    for m in PAN_RE.finditer(text):
-        add("pan", m.start(), m.end())
-    for m in IFSC_RE.finditer(text):
-        add("ifsc", m.start(), m.end())
-    for m in EMAIL_RE.finditer(text):
-        add("email", m.start(), m.end())
-    for m in UPI_RE.finditer(text):
-        add("upi", m.start(), m.end())
-    for m in PHONE_RE.finditer(text):
-        add("phone", m.start(), m.end())
+    for d in DETECTORS:
+        if d.region in active:
+            for s, e in d.find(text):
+                add(d.kind, s, e)
     if names:
         from .ner import name_spans
         for st, en in name_spans(text):
@@ -190,8 +196,8 @@ def redact(text: str, findings: list[Finding] | None = None) -> str:
     return "".join(out)
 
 
-def classify_text(text: str, snippet_len: int = 160) -> Classification:
-    findings = find_pii(text)
+def classify_text(text: str, snippet_len: int = 160, regions=None) -> Classification:
+    findings = find_pii(text, regions=regions)
     counts: dict[str, int] = {}
     for f in findings:
         counts[f.kind] = counts.get(f.kind, 0) + 1
@@ -255,8 +261,9 @@ class Vault:
     seeing the value. After the reply comes back, restore() swaps them back.
     """
 
-    def __init__(self, min_level: str = "confidential", names: bool = True):
+    def __init__(self, min_level: str = "confidential", names: bool = True, regions=None):
         self.names = names
+        self.regions = regions
         # IFSC codes ("internal") identify a bank branch, not a person, and help
         # the model; only confidential-and-above values are swapped out.
         self.min_level = min_level
@@ -265,7 +272,7 @@ class Vault:
         self.counts: dict[str, int] = {}
 
     def token_for(self, kind: str, value: str) -> str:
-        norm = re.sub(r"[\s-]", "", value) if kind in ("aadhaar", "card", "phone") else value
+        norm = value if kind in ("email", "upi", "person", "secret") else re.sub(r"[\s.()-]", "", value)
         key = f"{kind}:{norm}"
         tok = self.by_value.get(key)
         if tok is None:
@@ -277,7 +284,7 @@ class Vault:
         return tok
 
     def tokenize(self, text: str) -> str:
-        findings = [f for f in find_pii(text, names=self.names) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
+        findings = [f for f in find_pii(text, names=self.names, regions=self.regions) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
         if not findings:
             return text
         out, pos = [], 0
