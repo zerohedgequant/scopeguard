@@ -7,9 +7,10 @@ Two detectors, used together:
    finds "Asha Verma" in "please call Asha Verma tomorrow". Install with
    `pip install "scopeguard[ner]"` and `python -m spacy download en_core_web_sm`
    (or en_core_web_lg for better recall).
-2. Context rules that need nothing extra and suit Indian lending documents:
+2. Context rules that need nothing extra and suit Indian business documents:
    an honorific (Mr, Mrs, Ms, Dr, Shri, Smt, Kumari) or a field label
-   (Borrower:, Applicant:, Guarantor:, Name:, Dear ...) followed by 1 to 4
+   (Borrower:, Patient:, Policyholder:, Subscriber:, Ship to:, Employee:,
+   Name:, Dear ...; sector labels come from sectors.py) followed by 1 to 4
    capitalised words. They catch "Smt. Lakshmi Devi" even where a model trained
    on Western news text hesitates.
 
@@ -22,16 +23,22 @@ import os
 import re
 from functools import lru_cache
 
+from .sectors import NAME_LABELS
+
 log = logging.getLogger("scopeguard.ner")
 
-_NAME = r"[A-Z][a-z]+(?:\s+[A-Z]\.?)?(?:\s+[A-Z][a-z]+){0,3}"
+_NAME = r"[A-Z][a-z]+(?:\s+[A-Z](?:\.|\b))?(?:\s+[A-Z][a-z]+){0,3}"
 HONORIFIC_RE = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Shri|Smt|Sri|Kumari|Km)\.?\s+(" + _NAME + r")")
+_LABELS = {"borrower", "co-?borrower", "applicant", "co-?applicant", "guarantor", "customer", "nominee",
+           "account holder", "name", "beneficiary", "employee"} | {
+    re.escape(x).replace(r"\ ", r"\s+").replace("co\\-", "co-?") for x in NAME_LABELS}
 LABEL_RE = re.compile(
-    r"(?i:\b(?:borrower|co-?borrower|applicant|co-?applicant|guarantor|customer|nominee|"
-    r"account holder|name|beneficiary|employee)(?:'s)?(?:\s+name)?\s*[:\-]\s*)(" + _NAME + r")"
+    r"(?i:\b(?:" + "|".join(sorted(_LABELS, key=len, reverse=True)) + r")(?:'s)?(?:\s+name)?\s*[:\-]\s*)("
+    + _NAME + r")"
     r"|\bDear\s+(" + _NAME + r")")
 # Words that look like names after a label but are not.
-STOP = {"Not", "None", "The", "This", "Sir", "Madam", "Team", "Customer", "Borrower", "Applicant", "Yes", "No"}
+STOP = {"Not", "None", "The", "This", "Sir", "Madam", "Team", "Customer", "Borrower", "Applicant", "Yes", "No",
+        "Patient", "Employee", "Subscriber", "User", "Unknown", "Same", "Self"}
 
 
 def _rule_spans(text: str) -> list[tuple[int, int]]:

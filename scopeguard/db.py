@@ -63,6 +63,9 @@ class Tenant(Base):
     block_unverified_servers: Mapped[bool] = mapped_column(Boolean, default=False)
     # Which country PII packs run on content and prompts (detectors.REGIONS); NULL = India only.
     pii_regions: Mapped[list | None] = mapped_column(JSON, nullable=True, default=lambda: ["in"])
+    # Which sector packs run (sectors.SECTORS: lending, health, insurance, retail, telecom, hr, saas).
+    # Empty = base and country detectors only.
+    sectors: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

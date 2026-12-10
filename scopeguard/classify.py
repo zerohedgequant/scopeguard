@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass, field
 
 from .detectors import COUNTRY_IDS, COUNTRY_PHONES, Detector, luhn_valid, normalize_regions
+from .sectors import ALL_DETECTORS as SECTOR_DETECTORS
+from .sectors import detectors_for
 
 __all__ = ["luhn_valid"]  # re-exported: tests and older code import it from here
 
@@ -132,7 +134,8 @@ DETECTORS: list[Detector] = [
 ]
 
 # What finding each detector produces, and how sensitive that makes the content.
-DETECTOR_LEVEL = {d.kind: d.level for d in DETECTORS} | {"person": "confidential"}
+DETECTOR_LEVEL = ({d.kind: d.level for d in SECTOR_DETECTORS} | {d.kind: d.level for d in DETECTORS}
+                  | {"person": "confidential"})
 
 
 @dataclass
@@ -151,7 +154,7 @@ class Classification:
     redacted_snippet: str | None = None
 
 
-def find_pii(text: str, names: bool = False, regions=None) -> list[Finding]:
+def find_pii(text: str, names: bool = False, regions=None, sectors=None) -> list[Finding]:
     """names=True adds personal-name detection (NER). It is off for access-time
     classification, where a name alone should not raise a file's sensitivity,
     and on for the LLM proxy, where names must not reach the model.
@@ -159,7 +162,11 @@ def find_pii(text: str, names: bool = False, regions=None) -> list[Finding]:
     regions: the tenant's pii_regions, e.g. ["in", "eu"]. None means India only
     (the default for tenants created before regions existed). "global"
     detectors (secrets, cards, IBAN, email, account numbers, +country phones)
-    always run."""
+    always run.
+
+    sectors: the tenant's sector packs, e.g. ["health", "insurance"] (sectors.py).
+    Their detectors run first, so a labelled UAN or IMEI is not reported as an
+    Aadhaar or a card. Each still respects regions (ABHA only with "in")."""
     active = normalize_regions(regions)
     found: list[Finding] = []
     taken: list[tuple[int, int]] = []
@@ -169,7 +176,7 @@ def find_pii(text: str, names: bool = False, regions=None) -> list[Finding]:
             found.append(Finding(kind, s, e))
             taken.append((s, e))
 
-    for d in DETECTORS:
+    for d in [*detectors_for(sectors), *DETECTORS]:
         if d.region in active:
             for s, e in d.find(text):
                 add(d.kind, s, e)
@@ -196,8 +203,8 @@ def redact(text: str, findings: list[Finding] | None = None) -> str:
     return "".join(out)
 
 
-def classify_text(text: str, snippet_len: int = 160, regions=None) -> Classification:
-    findings = find_pii(text, regions=regions)
+def classify_text(text: str, snippet_len: int = 160, regions=None, sectors=None) -> Classification:
+    findings = find_pii(text, regions=regions, sectors=sectors)
     counts: dict[str, int] = {}
     for f in findings:
         counts[f.kind] = counts.get(f.kind, 0) + 1
@@ -261,9 +268,10 @@ class Vault:
     seeing the value. After the reply comes back, restore() swaps them back.
     """
 
-    def __init__(self, min_level: str = "confidential", names: bool = True, regions=None):
+    def __init__(self, min_level: str = "confidential", names: bool = True, regions=None, sectors=None):
         self.names = names
         self.regions = regions
+        self.sectors = sectors
         # IFSC codes ("internal") identify a bank branch, not a person, and help
         # the model; only confidential-and-above values are swapped out.
         self.min_level = min_level
@@ -272,7 +280,7 @@ class Vault:
         self.counts: dict[str, int] = {}
 
     def token_for(self, kind: str, value: str) -> str:
-        norm = value if kind in ("email", "upi", "person", "secret") else re.sub(r"[\s.()-]", "", value)
+        norm = value if kind in ("email", "upi", "person", "secret", "address", "abhaaddr") else re.sub(r"[\s.()-]", "", value)
         key = f"{kind}:{norm}"
         tok = self.by_value.get(key)
         if tok is None:
@@ -284,7 +292,8 @@ class Vault:
         return tok
 
     def tokenize(self, text: str) -> str:
-        findings = [f for f in find_pii(text, names=self.names, regions=self.regions) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
+        findings = [f for f in find_pii(text, names=self.names, regions=self.regions,
+                                                    sectors=self.sectors) if RANK[DETECTOR_LEVEL[f.kind]] >= RANK[self.min_level]]
         if not findings:
             return text
         out, pos = [], 0
