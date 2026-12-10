@@ -2,8 +2,9 @@
 # an outbound LLM provider or a Slack webhook.
 
 image:
-  repository: ghcr.io/zerohedgequant/scopeguard   # build from the repo Dockerfile and push to your registry
-  tag: "0.2.0"
+  repository: ghcr.io/zerohedgequant/scopeguard   # or your internal mirror of it
+  tag: ""        # empty = the chart's appVersion
+  digest: ""     # sha256:... from the release notes; wins over tag (recommended in production)
   pullPolicy: IfNotPresent
 
 # One replica: the audit hash chain is appended by a single writer.

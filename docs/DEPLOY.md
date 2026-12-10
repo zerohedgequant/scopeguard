@@ -2,13 +2,16 @@
 
 ## Kubernetes (Helm)
 
+Each release publishes a signed image and the chart to GHCR (see [RELEASING.md](RELEASING.md)). Verify the signature, mirror the image into your registry, then install with the digest from the release notes:
+
 ```bash
-docker build -t registry.internal/scopeguard:0.2.0 . && docker push registry.internal/scopeguard:0.2.0
+helm pull oci://ghcr.io/zerohedgequant/charts/scopeguard --version 0.2.0
 kubectl create namespace scopeguard
 kubectl -n scopeguard create secret generic scopeguard-env \
   --from-literal=SCOPEGUARD_OPENAI_API_KEY=sk-...          # only if you use the LLM proxy
-helm install sg deploy/helm/scopeguard -n scopeguard \
+helm install sg scopeguard-0.2.0.tgz -n scopeguard \
   --set image.repository=registry.internal/scopeguard \
+  --set image.digest=sha256:<digest from the release notes> \
   --set upstreamAllowlist="loans-mcp.lending.svc.cluster.local" \
   --set secretEnvFrom=scopeguard-env \
   --set networkPolicy.allowFromNamespaces={agents} \
@@ -30,4 +33,5 @@ For Postgres, create a Secret with key `SCOPEGUARD_DB_URL` and pass `--set datab
 
 ## Docker Compose (single VM)
 
-See `docker-compose.yml`.
+Production: `deploy/compose/` (Postgres, TLS via Caddy, nightly backups). See [OPERATIONS.md](OPERATIONS.md).
+The root `docker-compose.yml` is a quick local trial only (SQLite, plain HTTP, builds from source).

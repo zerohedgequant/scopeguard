@@ -20,7 +20,7 @@ def main() -> None:
     it.add_argument("--name", required=True)
     it.add_argument("--mode", default="monitor", choices=["monitor", "enforce"])
     sv = sub.add_parser("serve")
-    sv.add_argument("--host", default="0.0.0.0")
+    sv.add_argument("--host", default="0.0.0.0")  # nosec B104
     sv.add_argument("--port", type=int, default=8080)
     vf = sub.add_parser("verify", help="verify a tenant's audit chain directly from the database")
     vf.add_argument("--tenant", required=True)

@@ -95,10 +95,14 @@ def _sev(reason: str) -> str:
 def post_slack(tenant: Tenant, payload: dict) -> None:
     if not tenant.slack_webhook:
         return
+    if not tenant.slack_webhook.startswith("https://"):
+        # Only HTTPS webhooks: blocks file:// and plain-HTTP targets (bandit B310).
+        log.error("slack notify skipped: webhook must be an https:// URL")
+        return
     try:
         req = urllib.request.Request(tenant.slack_webhook, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=5)
+        urllib.request.urlopen(req, timeout=5)  # nosec B310
     except Exception as exc:  # alerting must never break the request path
         log.error("slack notify failed: %s", exc)
 

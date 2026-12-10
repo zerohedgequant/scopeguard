@@ -1,0 +1,40 @@
+# Deploy site/ to Cloudflare Pages (free plan) on every change to main.
+# One-time setup (docs/LAUNCH.md): repo secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID and
+# repo variable SITE_DOMAIN (e.g. scopeguard.in). Skips quietly until those exist.
+name: site
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/site.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: site
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      SITE_DOMAIN: ${{ vars.SITE_DOMAIN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check setup
+        id: ready
+        run: |
+          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ] && [ -n "$SITE_DOMAIN" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Cloudflare secrets or SITE_DOMAIN not set; skipping deploy (see docs/LAUNCH.md)"
+          fi
+      - name: Fill in the domain
+        if: steps.ready.outputs.ok == 'true'
+        run: grep -rl 'YOUR-DOMAIN' site | xargs -r sed -i "s/YOUR-DOMAIN/${SITE_DOMAIN}/g"
+      - uses: actions/setup-node@v4
+        if: steps.ready.outputs.ok == 'true'
+        with: {node-version: "22"}
+      - name: Deploy
+        if: steps.ready.outputs.ok == 'true'
+        run: npx --yes wrangler@4 pages deploy site --project-name scopeguard-site --branch main

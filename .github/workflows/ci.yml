@@ -1,5 +1,19 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # Trivy is run from its official image at a pinned version (the trivy-action tags were hijacked
+  # in March 2026, CVE-2026-33634). Bump deliberately after checking the release.
+  TRIVY_IMAGE: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.28.0@sha256:cdbb7c955abce02001a9f6c9f602fb195b7fadc1e812065883f695d1eeaba854
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -10,6 +24,23 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check --select F,E9 scopeguard tests demo
       - run: pytest -q
+      - run: python scripts/check_version.py
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -e ".[dev,postgres]"
+      - name: Dependency vulnerabilities (pip-audit)
+        run: pip-audit --skip-editable
+      - name: Static analysis (bandit, medium+ severity)
+        run: bandit -q -r scopeguard -ll
+      - name: Secrets in git history (gitleaks)
+        run: docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git /repo --redact --no-banner
+
   helm:
     runs-on: ubuntu-latest
     steps:
@@ -18,3 +49,24 @@ jobs:
       - run: helm lint deploy/helm/scopeguard
       - run: helm template t deploy/helm/scopeguard > /dev/null
       - run: helm template t deploy/helm/scopeguard --set database.existingSecret=db --set ingress.enabled=true --set networkPolicy.egressCIDRs={10.0.0.0/8} > /dev/null
+      - run: helm template t deploy/helm/scopeguard --set image.digest=sha256:0000 | grep -q '@sha256:0000'
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t scopeguard:ci --build-arg VERSION=ci --build-arg REVISION=${{ github.sha }} .
+      - name: Smoke test (read-only, no capabilities)
+        run: |
+          docker run -d --name sg -p 8080:8080 --read-only --tmpfs /tmp -v sgdata:/data \
+            --cap-drop ALL --security-opt no-new-privileges scopeguard:ci
+          for i in $(seq 1 30); do curl -fsS localhost:8080/health && break; sleep 1; done
+          docker exec sg python -m scopeguard init-tenant --name ci | grep -q admin_key
+      - name: Image vulnerabilities (fail on fixable critical)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" image \
+            --scanners vuln --ignore-unfixed --severity CRITICAL --exit-code 1 scopeguard:ci
+      - name: Compose stack validates
+        run: |
+          cd deploy/compose && cp .env.example .env && sed -i 's/CHANGE_ME/x/' .env
+          docker compose config -q

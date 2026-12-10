@@ -1,6 +1,6 @@
 [project]
 name = "scopeguard"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Purpose-bound access control and tamper-evident audit for AI agents (MCP gateway)"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "ruff>=0.6", "bandit>=1.8", "pip-audit>=2.7"]
 postgres = ["psycopg[binary]>=3.2"]
 # then: python -m spacy download en_core_web_sm   (or en_core_web_lg for better recall)
 ner = ["presidio-analyzer>=2.2"]
@@ -26,6 +26,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["scopeguard"]
+
+[tool.setuptools.dynamic]
+version = {attr = "scopeguard.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
