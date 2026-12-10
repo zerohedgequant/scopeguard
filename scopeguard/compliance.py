@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 from . import audit
 from .detectors import DEFAULT_REGIONS, REGIONS
+from .sectors import BASE_PACKS, SECTORS
 from .db import Agent, Alert, ApiKey, Approval, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 
 
@@ -46,7 +47,14 @@ def facts(db: Session, t: Tenant) -> dict:
     scans = count(Event, Event.action == "shadow_ai/scan")
     approvals = db.execute(select(Approval).where(Approval.tenant_id == t.id)).scalars().all()
     alerts = db.execute(select(Alert).where(Alert.tenant_id == t.id)).scalars().all()
+    first_ts = db.execute(select(func.min(Event.ts)).where(Event.tenant_id == t.id)).scalar()
+    log_days = 0
+    if first_ts:
+        from datetime import datetime, timezone
+        first = datetime.fromisoformat(first_ts.replace("Z", "+00:00"))
+        log_days = (utcnow().replace(tzinfo=timezone.utc) - first.astimezone(timezone.utc)).days
     return {
+        "log_days": log_days,
         "mode": t.mode,
         "chain_ok": chain["ok"], "chain_entries": chain["entries"],
         "agents": count(Agent), "agents_with_owner": count(Agent, Agent.owner_email.is_not(None)),
@@ -65,6 +73,7 @@ def facts(db: Session, t: Tenant) -> dict:
         "role_keys": count(ApiKey, ApiKey.revoked_at.is_(None)),
         "slack": bool(t.slack_webhook),
         "pii_regions": sorted(t.pii_regions or DEFAULT_REGIONS),
+        "sectors": sorted(t.sectors or []),
     }
 
 
@@ -116,10 +125,34 @@ def ev_walls(f):
 
 def ev_classification(f):
     packs = "; ".join(REGIONS[r] for r in f["pii_regions"] if r in REGIONS)
+    sectors = ", ".join(SECTORS[s].title for s in f["sectors"] if s in SECTORS) or "none enabled"
     return ("evidenced" if f["rules"] else "partial",
             f"{f['rules']} classification rules; content detectors for cards (Luhn), IBAN (mod 97), account "
-            f"numbers, emails, phones and secrets, plus country packs ({packs}); "
+            f"numbers, emails, phones and secrets, plus country packs ({packs}) and sector packs ({sectors}); "
             "only redacted snippets and hashes stored.")
+
+
+def _log_retention(days_needed: int, where: str = ""):
+    def ev(f):
+        if not f["chain_entries"]:
+            return "gap", "No audit entries yet."
+        held = f"Audit chain holds {f['log_days']} days of agent activity ({f['chain_entries']} entries, "
+        held += f"verification {'PASSED' if f['chain_ok'] else 'FAILED'})."
+        if f["log_days"] >= days_needed:
+            return "evidenced", held
+        return "partial", (held + f" The requirement is {days_needed} days{where}: keep the ScopeGuard database "
+                           "and its backups at least that long.")
+    return ev
+
+
+def ev_sensitive_auth_data(f):
+    if not f["llm_calls"]:
+        return "gap", "LLM proxy not in use: nothing shows card data is kept out of prompts and model logs."
+    on = "retail" in f["sectors"]
+    return ("evidenced" if on and f["llm_mode"] != "off" else "partial",
+            f"{f['llm_calls']} model calls inspected; card numbers (Luhn) are always tokenised"
+            + ("; CVV and expiry detectors are on (retail pack)." if on else
+               "; turn on the retail pack to also catch CVV and expiry dates."))
 
 
 def ev_human_oversight(f):
@@ -179,6 +212,70 @@ def ev_breach_ready(f):
 
 
 PACKS: dict[str, dict] = {
+    # ---------------------------------------------------------------- cross-sector (India)
+    "cert-in": {
+        "title": "CERT-In Directions under s.70B(6) of the IT Act (28 April 2022)",
+        "controls": [
+            Control("CERTIN-1", "Logs kept for 180 days", "ICT system logs are kept securely for a rolling 180 "
+                    "days, within India, and produced to CERT-In on request.", _log_retention(180, " (in India)")),
+            Control("CERTIN-2", "Incident reporting within 6 hours", "Listed cyber incidents, including data "
+                    "breaches and data leaks, are reported to CERT-In within 6 hours of noticing them.",
+                    ev_breach_ready),
+            Control("CERTIN-3", "Detection of unauthorised access", "Unauthorised access to data and systems is "
+                    "detected so that it can be reported.", ev_monitoring),
+        ]},
+    # ---------------------------------------------------------------- sector regulators
+    "irdai-cyber": {
+        "title": "IRDAI Information and Cyber Security Guidelines (2023, revised 2026)",
+        "controls": [
+            Control("IRDAI-1", "Access control on need-to-know", "Access to policyholder data is limited to what "
+                    "each role and system needs.", ev_least_privilege),
+            Control("IRDAI-2", "Logging and monitoring", "Access to information assets is logged, the logs are "
+                    "protected and reviewed, and incidents are reported to the regulator on time.", ev_audit_trail),
+            Control("IRDAI-3", "Data classification and leakage prevention", "Policyholder data is classified and "
+                    "protected against leakage.", ev_classification),
+            Control("IRDAI-4", "Third parties and outsourced services", "Intermediaries, TPAs and technology "
+                    "vendors with access to data are known and overseen.", ev_vendor),
+            Control("IRDAI-5", "Segregation between functions", "Claims, underwriting, investigation and "
+                    "distribution data are kept apart where required.", ev_walls),
+        ]},
+    "abdm-hdmp": {
+        "title": "ABDM Health Data Management Policy (National Health Authority) with DPDP Act duties",
+        "controls": [
+            Control("ABDM-1", "Purpose and consent-bound use", "Health data is used only for the purpose the "
+                    "patient consented to, for the period consented.", ev_least_privilege),
+            Control("ABDM-2", "Minimum data shared", "Only the health data needed is shared, including with AI "
+                    "model providers.", ev_llm),
+            Control("ABDM-3", "Logs of access to health records", "Every access to a health record is logged "
+                    "and can be shown to the patient and auditors.", ev_audit_trail),
+            Control("ABDM-4", "Separation of de-identified and identified data", "Research and analytics use "
+                    "de-identified data and are kept apart from care records.", ev_walls),
+        ]},
+    "pci-dss": {
+        "title": "PCI DSS v4.0.1 (PCI Security Standards Council, 2024)",
+        "controls": [
+            Control("PCI-1", "Sensitive authentication data not stored", "CVV, full track data and PINs are not "
+                    "kept after authorisation, including in logs and AI prompts.", ev_sensitive_auth_data,
+                    "Req. 3.3"),
+            Control("PCI-2", "Need-to-know access to cardholder data", "Access to cardholder data is limited by "
+                    "business need.", ev_least_privilege, "Req. 7"),
+            Control("PCI-3", "Audit logs of access", "Access to cardholder data is logged and logs are protected "
+                    "and kept for at least 12 months.", _log_retention(365), "Req. 10"),
+            Control("PCI-4", "Third-party service providers", "Providers that could affect cardholder data are "
+                    "listed and monitored.", ev_vendor, "Req. 12.8"),
+        ]},
+    "telecom-cyber": {
+        "title": "Telecommunications (Telecom Cyber Security) Rules, 2024 under the Telecommunications Act, 2023",
+        "controls": [
+            Control("TCS-1", "Security policy and access control", "The telecom entity enforces a security policy "
+                    "including access control over traffic and subscriber data.", ev_least_privilege),
+            Control("TCS-2", "Incident reporting within 6 hours", "Security incidents are reported to the "
+                    "government within 6 hours, with details within 24 hours.", ev_breach_ready),
+            Control("TCS-3", "Logs to investigate incidents", "Records of access are kept to reconstruct an "
+                    "incident.", ev_audit_trail),
+            Control("TCS-4", "Separation of network and care data", "Call records and location are kept from "
+                    "functions that do not need them.", ev_walls),
+        ]},
     "rbi-itgov": {
         "title": "RBI Master Direction on IT Governance, Risk, Controls and Assurance Practices (2023)",
         "controls": [
@@ -320,8 +417,16 @@ PACKS: dict[str, dict] = {
 }
 
 
+def sector_packs(sectors) -> list[str]:
+    """Packs for a tenant's sectors, base packs (DPDP, CERT-In) always included, each once."""
+    keys: list[str] = []
+    for sid in sorted(sectors or []):
+        keys += [k for k in SECTORS[sid].packs if k not in keys]
+    return keys + [k for k in BASE_PACKS if k not in keys]
+
+
 def build_pack(db: Session, t: Tenant, framework: str) -> dict:
-    keys = list(PACKS) if framework == "all" else [framework]
+    keys = list(PACKS) if framework == "all" else sector_packs(t.sectors) if framework == "sector" else [framework]
     f = facts(db, t)
     out = {"tenant": t.name, "generated_at": audit.iso(utcnow()), "chain_ok": f["chain_ok"], "packs": []}
     for k in keys:

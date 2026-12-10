@@ -4,6 +4,7 @@
     python -m scopeguard serve [--host 0.0.0.0 --port 8080]
     python -m scopeguard verify --tenant ten_...
     python -m scopeguard redteam --admin-key ... --agent-id agt_... --agent-key ...
+    python -m scopeguard sectors [--demo] [--sector health]
 """
 from __future__ import annotations
 
@@ -40,7 +41,14 @@ def main() -> None:
     rt.add_argument("--agent-key", required=True)
     rt.add_argument("--out", default="redteam-report.md")
     rt.add_argument("--json", dest="json_out")
+    se = sub.add_parser("sectors", help="list sector packs; --demo shows what each one redacts")
+    se.add_argument("--demo", action="store_true", help="redact each sector's sample prompt and print before/after")
+    se.add_argument("--sector", help="only this sector")
     a = p.parse_args()
+
+    if a.cmd == "sectors":
+        sectors_cmd(a)
+        return
 
     if a.cmd == "redteam":
         from .redteam import main as redteam_main
@@ -62,6 +70,22 @@ def main() -> None:
         elif a.cmd == "verify":
             from .audit import verify
             print(json.dumps(verify(db, a.tenant), indent=2))
+
+
+def sectors_cmd(a) -> None:
+    from .classify import Vault
+    from .sectors import SECTORS
+    ids = [a.sector] if a.sector else list(SECTORS)
+    for sid in ids:
+        if sid not in SECTORS:
+            raise SystemExit(f"unknown sector {sid!r}; choose from {', '.join(SECTORS)}")
+        s = SECTORS[sid]
+        print(f"\n== {s.id}: {s.title}\n   for:    {s.who}\n   data:   {s.data}")
+        print(f"   detect: {', '.join(sorted({d.kind for d in s.detectors}))}")
+        print(f"   packs:  {', '.join(s.packs)}")
+        if a.demo:
+            v = Vault(sectors=[sid], regions=["in", "us"])
+            print(f"   before: {s.sample}\n   model:  {v.tokenize(s.sample)}")
 
 
 def shadow_scan(a) -> None:
