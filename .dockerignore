@@ -1,0 +1,17 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+*.db
+.pytest_cache
+.ruff_cache
+.venv
+*.egg-info
+build
+dist
+docs
+demo
+site
+tests
+deploy
+scripts

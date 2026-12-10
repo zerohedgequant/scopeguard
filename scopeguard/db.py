@@ -395,11 +395,12 @@ def upgrade_schema(engine) -> list[str]:
             for col in table.columns:
                 if col.name in have:
                     continue
+                # Names come from our own SQLAlchemy models, never from input.
                 ddl = f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'
-                conn.execute(text(ddl))
+                conn.execute(text(ddl))  # nosec B608
                 default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
                 if default is not None:
-                    conn.execute(text(f"UPDATE {table.name} SET {col.name} = :v"), {"v": default})
+                    conn.execute(text(f"UPDATE {table.name} SET {col.name} = :v"), {"v": default})  # nosec B608
                 added.append(f"{table.name}.{col.name}")
     return added
 

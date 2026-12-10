@@ -8,11 +8,11 @@ Costs and timelines below are rough planning ranges, not quotes. Get two or thre
 
 - [ ] **Secure development basics** in the repo
   - [x] CI runs tests and lint on every PR
-  - [ ] Add dependency scanning (`pip-audit` in CI) and GitHub Dependabot alerts
-  - [ ] Add secret scanning (GitHub's built-in, plus a pre-commit `detect-secrets` hook)
-  - [ ] Add a SAST pass (`bandit -r scopeguard`) to CI and triage what it finds
-  - [ ] Sign release images and publish an SBOM (`syft` → CycloneDX) with every release
-- [ ] **SECURITY.md**: how to report a vulnerability, response targets, a dedicated security@ mailbox
+  - [x] Add dependency scanning (`pip-audit` in CI) and GitHub Dependabot alerts
+  - [x] Add secret scanning (`gitleaks` in CI; also turn on GitHub's built-in if your plan has it)
+  - [x] Add a SAST pass (`bandit -r scopeguard`) to CI and triage what it finds
+  - [x] Sign release images (cosign) and publish an SBOM (CycloneDX) with every release
+- [x] **SECURITY.md**: how to report a vulnerability, response targets, a dedicated security@ mailbox
 - [ ] **Threat model** for the gateway (one page): trust boundaries are agent → gateway, gateway → tool server, admin API, Slack callback and the database. Most of this is already in DECISIONS.md, so collect it in one place.
 - [ ] **Vendor-risk answer pack**: pre-filled answers to a typical NBFC vendor questionnaire (data location, encryption, access, incident response, BCP, sub-processors). Since ScopeGuard is self-hosted, many answers are "runs in your environment; we have no access by default", which is a strong position. Write it down once.
 - [ ] **Your own hygiene**: hardware security keys on GitHub, Google and cloud accounts; a password manager; a separate laptop profile for client work.

@@ -99,11 +99,12 @@ SECRET_RES = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
+# (bandit B105 below: "restricted" is a sensitivity label, not a password.)
 # What finding each detector produces, and how sensitive that makes the content.
 DETECTOR_LEVEL = {
     "aadhaar": "restricted",
     "card": "restricted",
-    "secret": "restricted",
+    "secret": "restricted",  # nosec B105
     "pan": "confidential",
     "upi": "confidential",
     "email": "confidential",

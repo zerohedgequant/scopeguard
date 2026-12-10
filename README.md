@@ -119,10 +119,14 @@ It plays out an NBFC support ticket in which a prompt injection tries a bulk KYC
 
 ## Self-host
 
+Quick local trial (SQLite, plain HTTP, built from source):
+
 ```bash
 docker compose up -d
 docker compose exec scopeguard python -m scopeguard init-tenant --name "My NBFC"   # prints admin key once
 ```
+
+Production: signed release images and the Helm chart are published to GHCR on every `v*` tag ([docs/RELEASING.md](docs/RELEASING.md)). Single VM with Postgres, TLS and backups: [docs/OPERATIONS.md](docs/OPERATIONS.md). Kubernetes: [docs/DEPLOY.md](docs/DEPLOY.md). Company launch checklist (domain, email, GitHub settings, costs): [docs/LAUNCH.md](docs/LAUNCH.md). Vulnerability reports: [SECURITY.md](SECURITY.md).
 
 1. Set `SCOPEGUARD_UPSTREAM_ALLOWLIST` to the hosts of your MCP tool servers.
 2. `POST /v1/rules`: classification rules, for example `loans://**/kyc` set to restricted.
@@ -181,7 +185,9 @@ scopeguard/
   ui.py         dashboard (single HTML page)
 demo/           fake NBFC MCP server, fake model provider, sample OAuth exports, narrated demos
 tests/          51 tests: policy, classifier, chain tampering, gateway, LLM proxy (incl. streaming), shadow scan, tenant isolation
-docs/           DECISIONS.md, LEARN.md (concepts and exercises)
+docs/           DECISIONS.md, LEARN.md (concepts and exercises), RELEASING, OPERATIONS, LAUNCH
+deploy/         helm/ (Kubernetes), compose/ (production single VM), slack/
+scripts/        check_version.py (release guard)
 ```
 
 ## Honest limits

@@ -10,6 +10,7 @@ import httpx
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
+from . import __version__
 from .api import router as api_router
 from .api import slack_router
 from .db import make_engine, make_sessionmaker
@@ -46,7 +47,7 @@ def create_app(db_url: str | None = None, sweep_seconds: float | None = None,
         stop.set()
         await app.state.http.aclose()
 
-    app = FastAPI(title="ScopeGuard", version="0.1.0", lifespan=lifespan,
+    app = FastAPI(title="ScopeGuard", version=__version__, lifespan=lifespan,
                   description="Purpose-bound access control and tamper-evident audit for AI agents.")
     app.state.Session = Session
     app.state.engine = engine
