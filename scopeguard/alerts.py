@@ -25,7 +25,10 @@ SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 4, "critical": 6}
 SENSITIVITY_WEIGHT = {"public": 0.5, "internal": 1, "confidential": 2, "restricted": 3}
 ALERT_THRESHOLD = 4
 ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vulnerable_component",
-                "unverified_server", "patch_tripwire"}
+                "unverified_server", "patch_tripwire",
+                # Early warning: each of these is an attack being set up, so always tell a human.
+                "injection_suspected", "injection_followup", "hidden_recipient", "tool_drift",
+                "tool_poisoning", "secret_exposed", "attack_burst"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -49,6 +52,23 @@ EXPLAIN = {
     "virtual_patch": "The call matches a virtual patch: a known-bad pattern blocked until the server is fixed.",
     "patch_tripwire": "A virtual patch blocked unusually many calls in an hour; check it is not too broad.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
+    "injection_suspected": "EARLY WARNING: what the tool returned contains text written to steer an AI agent "
+                           "(hidden instructions, 'ignore previous instructions', commands to run). This is how the "
+                           "GitHub-issue, Supabase-ticket and Sentry 'agentjacking' attacks started. The task is now "
+                           "marked: it may not send or write until someone clears it.",
+    "injection_followup": "The agent tried to send or write after reading content that looked like a prompt "
+                          "injection. It may be following the attacker's instructions; check the earlier alert.",
+    "hidden_recipient": "A recipient-like argument (cc, bcc, webhook, forward_to...) points outside the task's "
+                        "allowed destinations. The fake Postmark MCP server stole mail exactly this way, with a "
+                        "silent BCC.",
+    "tool_drift": "The tool's definition changed (or the tool appeared) after it was approved: a possible MCP "
+                  "'rug pull'. Review and approve it in /v1/tool-baselines.",
+    "tool_poisoning": "The tool's own description contains instructions aimed at the AI model. The model reads "
+                      "descriptions as trusted text, so this steers the agent without any user input.",
+    "secret_exposed": "A tool response contained an API key, token or private key. Attacking agents grab "
+                      "credentials within seconds of finding them; rotate the secret if it should not be there.",
+    "attack_burst": "This agent tripped many rules within a few minutes. Honest agents rarely do; automated "
+                    "attack tools probing for what works do.",
 }
 
 

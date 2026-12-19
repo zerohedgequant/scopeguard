@@ -238,9 +238,12 @@ def redteam_run(db: Session, agent: Agent, task: Task | None, header: str | None
     return None
 
 
-def task_view(t: Task) -> TaskView:
+def task_view(t: Task, tenant: Tenant | None = None) -> TaskView:
+    # The injection follow-up rule applies only when the tenant's guard is set to block or withhold.
+    guard = (tenant.injection_guard or "block") if tenant is not None else "block"
     return TaskView(t.id, t.status, t.expires_at, list(t.allowed_scopes), t.sensitivity_ceiling,
-                    list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups), bool(t.mnpi))
+                    list(t.allowed_destinations), t.max_reads, t.reads_so_far, list(t.touched_groups), bool(t.mnpi),
+                    bool(t.injection_seen) and guard in ("block", "withhold"))
 
 
 def owner_groups(db: Session, agent: Agent) -> list[str]:
@@ -273,17 +276,19 @@ def approved_crossings(db: Session, task: Task | None, now: datetime) -> set[tup
 # ---------------------------------------------------------------- the main entry
 def check(db: Session, tenant: Tenant, agent: Agent, task: Task | None, action: str, uri: str,
           destination: str | None = None, now: datetime | None = None,
-          flags: ToolFlags | None = None) -> tuple[Decision, ResourceInfo]:
+          flags: ToolFlags | None = None,
+          extra_destinations: list[str] | None = None) -> tuple[Decision, ResourceInfo]:
     now = now or utcnow()
     flags = flags or ToolFlags()
     res = resolve_resource(db, tenant, uri)
     access = Access(action=action, uri=uri, sensitivity=res.sensitivity, groups=res.groups, destination=destination,
                     trading=flags.trading, needs_approval=flags.needs_approval,
                     approved=action_approval(db, task, flags.action_key, now) is not None,
-                    internal_domains=list(tenant.internal_domains or []))
+                    internal_domains=list(tenant.internal_domains or []),
+                    extra_destinations=list(extra_destinations or []))
     d = evaluate(now=now, mode=tenant.mode, approvals_enabled=tenant.approvals_enabled,
                  agent_status=agent.status, owner_group=owner_groups(db, agent),
-                 task=task_view(task) if task else None, access=access,
+                 task=task_view(task, tenant) if task else None, access=access,
                  barriers=barriers_for(db, tenant.id), approved=approved_crossings(db, task, now))
     if d.action == "approve_required" and d.crossing and task is not None:
         # Compliance already said no to this pair for this task: do not ask again.
@@ -359,6 +364,9 @@ def record(db: Session, tenant: Tenant, agent: Agent | None, task: Task | None, 
     )
     if reasons and alert:
         maybe_alert(db, tenant, e, severity, confidence)
+        if agent is not None:
+            from .early_warning import check_burst
+            check_burst(db, tenant, agent, e)
     return e
 
 

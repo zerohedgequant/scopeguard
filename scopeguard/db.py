@@ -61,6 +61,17 @@ class Tenant(Base):
     internal_domains: Mapped[list] = mapped_column(JSON, default=list)
     # Refuse MCP servers that are missing from the trust registry (enforce mode only).
     block_unverified_servers: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Early warning (early_warning.py). injection_guard: off | alert (alert only) | block (default:
+    # after poisoned content, the task may not send or write) | withhold (enforce mode also
+    # withholds the poisoned response itself, so the agent never reads it).
+    injection_guard: Mapped[str] = mapped_column(String, default="block")
+    # Enforce mode: refuse calls to tools whose definition changed since approval, and hide
+    # them from tools/list until a human approves the new definition.
+    block_tool_drift: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Blocked/flagged calls by one agent within 5 minutes that raise an attack_burst alert (0 = off).
+    burst_threshold: Mapped[int] = mapped_column(Integer, default=10)
+    # Quarantine the agent automatically when a burst trips.
+    burst_quarantine: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -148,6 +159,10 @@ class Task(Base):
     # Red-team task: every call is evaluated and logged but never forwarded to the tool server,
     # and it pages nobody. Opened by `python -m scopeguard redteam`.
     redteam: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Set when a response this task read looked like a prompt injection. From then on the
+    # task may not send or write (injection_followup) until compliance clears it.
+    injection_seen: Mapped[bool] = mapped_column(Boolean, default=False)
+    injection_source: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class ResourceRule(Base):
@@ -363,6 +378,30 @@ class VirtualPatch(Base):
     created_by: Mapped[str] = mapped_column(String, default="admin")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class ToolBaseline(Base):
+    """The approved definition of one MCP tool, to catch a rug pull (definition changed later)
+    and tool poisoning (instructions hidden in the description the model reads)."""
+
+    __tablename__ = "tool_baselines"
+    __table_args__ = (UniqueConstraint("tenant_id", "server", "tool"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("tbl"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    server: Mapped[str] = mapped_column(String)
+    tool: Mapped[str] = mapped_column(String)
+    fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)  # approved definition
+    description: Mapped[str] = mapped_column(Text, default="")
+    pending_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)  # seen, not yet approved
+    pending_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String, default="approved")  # approved | pending
+    poisoned: Mapped[bool] = mapped_column(Boolean, default=False)
+    poison_signals: Mapped[list] = mapped_column(JSON, default=list)
+    cleared_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 def make_engine(url: str | None = None):

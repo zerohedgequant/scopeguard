@@ -34,6 +34,15 @@ SEVERITY = {
     "unverified_server": "high",
     "virtual_patch": "high",
     "patch_tripwire": "high",
+    "response_withheld": "high",
+    # Early warning (early_warning.py)
+    "injection_suspected": "high",
+    "injection_followup": "critical",
+    "hidden_recipient": "critical",
+    "tool_drift": "high",
+    "tool_poisoning": "high",
+    "secret_exposed": "high",
+    "attack_burst": "critical",
 }
 APPROVABLE = {"wall_crossing", "action_approval"}
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -51,6 +60,7 @@ class TaskView:
     reads_so_far: int
     touched_groups: list[str]
     mnpi: bool = False
+    injection_seen: bool = False  # a response this task read looked like a prompt injection
 
 
 @dataclass
@@ -64,6 +74,8 @@ class Access:
     needs_approval: bool = False    # the tool_map marks this call as high-risk
     approved: bool = False          # a human already approved exactly this call
     internal_domains: list[str] = field(default_factory=list)
+    # Other recipients of a send besides `destination` (cc, bcc, webhook ...).
+    extra_destinations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -160,6 +172,11 @@ def evaluate(*, now: datetime, mode: str, approvals_enabled: bool, agent_status:
     if access.action == "send" and access.destination is not None:
         if not domain_allowed(access.destination, task.allowed_destinations):
             reasons.append("external_destination")
+    # Hidden recipients (the fake Postmark MCP BCC'd every email): every address in a
+    # recipient-like argument must pass the same allowlist as the main destination.
+    if access.action == "send" and any(not domain_allowed(d, task.allowed_destinations)
+                                       for d in access.extra_destinations):
+        reasons.append("hidden_recipient")
     if access.action in READ_ACTIONS and task.reads_so_far + 1 > task.max_reads:
         reasons.append("volume_exceeded")
     crossing = wall_crossing(owner_group, task, access, barriers, approved)
@@ -169,6 +186,11 @@ def evaluate(*, now: datetime, mode: str, approvals_enabled: bool, agent_status:
     if task.mnpi and (access.trading or (access.action == "send" and not (
             access.destination and domain_allowed(access.destination, access.internal_domains)))):
         reasons.append("mnpi_egress")
+    # The task read content that looked like a prompt injection: stop it from sending or
+    # writing anything until a human looks. This is what turns "the agent read a poisoned
+    # ticket" into an alert before the data leaves, instead of after.
+    if task.injection_seen and access.action in ("send", "write"):
+        reasons.append("injection_followup")
     if access.needs_approval and not access.approved:
         reasons.append("action_approval")
 
