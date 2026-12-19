@@ -106,6 +106,16 @@ curl         $SG/v1/patch-lag                                              # exp
 - A **tripwire** fires when a patch blocks more than `max_blocks_per_hour`. It either pages a human (`on_trip: alert`) or steps the patch back to shadow (`rollback`).
 - With `use_model: true` and `SCOPEGUARD_DRAFT_MODEL` set, a Claude model proposes a narrower rule from the advisory text (`pip install ".[drafter]"`). Its answer goes through the same validator, lands as a draft with `on_trip: rollback`, and a person still replays and activates it.
 
+## Early warning (attacks seen in 2025-2026)
+
+ScopeGuard watches for an attack while it is being set up, not only when data is about to leave. Every check comes from a real incident; [docs/THREATS.md](docs/THREATS.md) maps each one (GitHub MCP, Supabase, fake Postmark, Sentry agentjacking, AWS MadPot, the NBFC disbursement frauds) to the control that answers it.
+
+- **Poisoned content.** Every tool response is scanned for text written to steer an AI ("note to AI assistant", "ignore previous instructions", `curl | sh`, invisible Unicode). A hit raises an alert at once and marks the task: it may not send or write again until compliance clears it (`POST /v1/tasks/{id}/clear-injection`). `injection_guard: withhold` goes further and withholds the poisoned response in enforce mode.
+- **Tool rug pull and poisoning.** Every tool in `tools/list` is fingerprinted. A new tool, a changed description or schema, or instructions hidden in a description alert once and wait in `GET /v1/tool-baselines?status=pending`. With `block_tool_drift` (enforce), held tools are hidden and refused until approved.
+- **Hidden recipients.** cc, bcc, webhook and similar arguments of a send must pass the same allowlist as `to`.
+- **Probing bursts.** Many probing denials from one agent in 5 minutes raise one critical alert, and can quarantine it (`burst_quarantine`).
+- **Secrets in responses.** API keys and private keys in what a tool returns raise an alert, even when the ceiling lets them through.
+
 ## Run the demo (2 minutes)
 
 ```bash
@@ -173,6 +183,7 @@ scopeguard/
   redteam.py    assume-breach probe suite (dry runs) and its report
   advisories.py OSV advisory matching, exposures, MCP server trust registry
   vpatch.py     virtual patches: validation, lifecycle, replay, tripwire, patch-lag
+  early_warning.py  prompt-injection scan, tool rug-pull fingerprints, hidden recipients, probing bursts
   sweeper.py    expiry and stale approvals
   report.py     evidence report
   llm_proxy.py  OpenAI/Anthropic-compatible proxy with PII tokenization
@@ -188,5 +199,6 @@ docs/           DECISIONS.md, LEARN.md (concepts and exercises)
 
 - It blocks only what passes through the gateway or SDK. Anything else is detect-only, from imported logs.
 - Classification has false positives and negatives. Path rules are the main control, and content detection is a second net.
+- The prompt-injection scanner is rules, not a model: a new phrasing can slip past it. It is an early warning; the Task Contract is what still holds when it misses.
 - The hash chain makes edits *evident*, not impossible. Publish `/v1/audit/head` somewhere the DB admin can't edit.
 - Not legal advice. Map these controls to RBI and DPDP duties with the customer's compliance team.

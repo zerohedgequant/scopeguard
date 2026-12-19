@@ -43,6 +43,8 @@ PERMISSIONS = [
     ("POST", "/v1/advisories", {"admin", "compliance"}),
     ("PUT", "/v1/trust-registry", {"admin", "compliance"}),
     ("POST", "/v1/patches", {"admin", "compliance"}),
+    ("POST", "/v1/tool-baselines/", {"admin", "compliance"}),
+    ("POST", "/v1/tasks/{task_id}/clear-injection", {"admin", "compliance"}),
 ]
 
 
@@ -133,7 +135,26 @@ class TenantPatch(BaseModel):
     llm_mode: str | None = None
     internal_domains: list[str] | None = None
     block_unverified_servers: bool | None = None
+    injection_guard: str | None = None
+    block_tool_drift: bool | None = None
+    burst_threshold: int | None = None
+    burst_quarantine: bool | None = None
     changed_by: str = "admin"
+
+    @field_validator("injection_guard")
+    @classmethod
+    def _guard(cls, v):
+        from .early_warning import GUARD_LEVELS
+        if v is not None and v not in GUARD_LEVELS:
+            raise ValueError(f"injection_guard must be one of {GUARD_LEVELS}")
+        return v
+
+    @field_validator("burst_threshold")
+    @classmethod
+    def _burst(cls, v):
+        if v is not None and not 0 <= v <= 10_000:
+            raise ValueError("burst_threshold must be between 0 (off) and 10000")
+        return v
 
     @field_validator("mode")
     @classmethod
@@ -155,7 +176,10 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
             "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
             "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or [],
-            "block_unverified_servers": bool(t.block_unverified_servers)}
+            "block_unverified_servers": bool(t.block_unverified_servers),
+            "injection_guard": t.injection_guard or "block", "block_tool_drift": bool(t.block_tool_drift),
+            "burst_threshold": t.burst_threshold if t.burst_threshold is not None else 10,
+            "burst_quarantine": bool(t.burst_quarantine)}
 
 
 @router.patch("/tenant")
@@ -328,7 +352,8 @@ def task_out(task: Task) -> dict:
             "max_sensitivity_read": task.max_sensitivity_read, "status": task.status,
             "broad_scope_reason": task.broad_scope_reason, "redteam": bool(task.redteam),
             "opened_at": audit.iso(task.opened_at), "expires_at": audit.iso(task.expires_at),
-            "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason}
+            "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason,
+            "injection_seen": bool(task.injection_seen), "injection_source": task.injection_source}
 
 
 @router.post("/tasks")
@@ -642,6 +667,50 @@ def get_registry(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db
                         for r in rows],
             "seen": [{"name": a.name, "version": a.version, "trust": adv.trust_status(db, t.id, a.name, a.version)}
                      for a in seen]}
+
+
+# ---------------------------------------------------------------- early warning
+@router.get("/tool-baselines")
+def list_tool_baselines(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+                        status: str | None = None):
+    """Every MCP tool seen in tools/list, with its approved and pending definitions.
+    status=pending lists only the tools waiting for review (changed, new or poisoned)."""
+    from .db import ToolBaseline
+    from .early_warning import baseline_out
+    rows = db.execute(select(ToolBaseline).where(ToolBaseline.tenant_id == t.id)
+                      .order_by(ToolBaseline.server, ToolBaseline.tool)).scalars().all()
+    if status == "pending":
+        rows = [b for b in rows if b.status == "pending" or b.poisoned]
+    return [baseline_out(b) for b in rows]
+
+
+@router.post("/tool-baselines/{baseline_id}/approve")
+def approve_tool_baseline(baseline_id: str, body: Actor, t: Tenant = Depends(admin_tenant),
+                          db: Session = Depends(get_db)):
+    """A human read the new definition and accepts it; it becomes the baseline."""
+    from .db import ToolBaseline
+    from .early_warning import approve_tool, baseline_out
+    b = owned(db, ToolBaseline, baseline_id, t)
+    before = baseline_out(b)
+    approve_tool(b, body.by)
+    db.commit()
+    eng.record_admin(db, t, body.by, "tool-baseline/approve",
+                     {"baseline_id": b.id, "server": b.server, "tool": b.tool, "reason": body.reason,
+                      "was_status": before["status"], "was_poisoned": before["poisoned"]})
+    return baseline_out(b)
+
+
+@router.post("/tasks/{task_id}/clear-injection")
+def clear_injection(task_id: str, body: Actor, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """A human checked the content that tripped the injection scanner and judged it harmless,
+    so the task may send and write again. The alert and the audit trail stay."""
+    task = owned(db, Task, task_id, t)
+    was = task.injection_source
+    task.injection_seen, task.injection_source = False, None
+    db.commit()
+    eng.record_admin(db, t, body.by, "task/clear-injection", {"source": was, "reason": body.reason},
+                     task_id=task.id, agent_id=task.agent_id)
+    return task_out(task)
 
 
 # ---------------------------------------------------------------- virtual patches
