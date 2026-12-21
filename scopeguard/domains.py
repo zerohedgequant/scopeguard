@@ -17,6 +17,7 @@ import re
 import socket
 import ssl
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, urljoin, urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -45,15 +46,20 @@ def clean_domain(s: str) -> str:
     return d
 
 
-def lookup(name: str, kind: str) -> list[str]:
-    """Records of one kind, or [] when there are none. Raises LookupFailed when DNS did not answer."""
+def lookup(name: str, kind: str, must_exist: bool = False) -> list[str]:
+    """Records of one kind, or [] when there are none. Raises LookupFailed when DNS did not answer, and
+    CheckError when the name itself does not exist and must_exist is set."""
     import dns.exception
     import dns.resolver
     r = dns.resolver.Resolver()
     r.lifetime = TIMEOUT
     try:
         ans = r.resolve(name, kind)
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+    except dns.resolver.NoAnswer:
+        return []
+    except dns.resolver.NXDOMAIN:
+        if must_exist:
+            raise CheckError(f"{name} does not exist. Check the spelling, or whether the domain has run out") from None
         return []
     except (dns.exception.DNSException, OSError) as exc:
         raise LookupFailed(f"{kind} {name}: {type(exc).__name__}") from None
@@ -67,22 +73,26 @@ def spf_records(name: str) -> list[str]:
     return [t for t in lookup(name, "TXT") if re.match(r"(?i)^v=spf1(\s|$)", t)]
 
 
-def count_spf_lookups(record: str, depth: int = 0, seen: set[str] | None = None) -> int:
-    """Receivers stop after 10 DNS lookups and then ignore the whole record (RFC 7208 section 4.6.4)."""
-    seen = set() if seen is None else seen
+def count_spf_lookups(record: str) -> int:
+    """Receivers stop after 10 DNS lookups and then ignore the whole record (RFC 7208 section 4.6.4).
+    A service that is included twice counts twice. Counting stops at 20: more makes no difference."""
     n = 0
-    for term in record.split()[1:]:
-        t = term.lstrip("+-~?").lower()
-        m = re.match(r"^(include:|redirect=)(.+)$", t)
-        if m:
-            n += 1
-            target = m[2]
-            if depth < 10 and n <= 20 and target not in seen and "%" not in target:
-                seen.add(target)
-                for rec in spf_records(target)[:1]:
-                    n += count_spf_lookups(rec, depth + 1, seen)
-        elif re.match(r"^(a|mx|ptr)([:/]|$)|^exists:", t):
-            n += 1
+
+    def walk(rec: str, above: tuple[str, ...]) -> None:
+        nonlocal n
+        for term in rec.split()[1:]:
+            t = term.lstrip("+-~?").lower()
+            if n >= 20:
+                return
+            m = re.match(r"^(?:include:|redirect=)(.+)$", t)
+            if m:
+                n += 1
+                if m[1] not in above and "%" not in m[1]:
+                    for r in spf_records(m[1])[:1]:
+                        walk(r, above + (m[1],))
+            elif re.match(r"^(a|mx|ptr)([:/]|$)|^exists:", t):
+                n += 1
+    walk(record, ())
     return n
 
 
@@ -139,7 +149,7 @@ def check_email(domain: str) -> tuple[list[Found], dict]:
         n = count_spf_lookups(spf[0])
         facts["spf_lookups"] = n
         if n > 10:
-            add("spf-lookups", f"SPF needs {n} lookups; receivers stop at 10", "medium",
+            add("spf-lookups", f"SPF needs {'20 or more' if n >= 20 else n} lookups; receivers stop at 10", "medium",
                 "Past ten, the check fails, so your real mail can land in spam and fakes are not caught.",
                 "Remove services you no longer use from the record.", record=spf[0][:500])
 
@@ -191,29 +201,29 @@ def public_addresses(host: str) -> list[str]:
     return ips
 
 
-def tls_get(host: str, ip: str, port: int = 443, cafile: str | None = None) -> dict:
-    """One HTTPS request for '/'. Connects to the address that was already vetted, so a DNS answer that
+def tls_get(host: str, ip: str, port: int = 443, cafile: str | None = None, path: str = "/") -> dict:
+    """One HTTPS request. Connects to the address that was already vetted, so a DNS answer that
     changes in between cannot redirect it."""
     ctx = ssl.create_default_context(cafile=cafile)
     out: dict = {"trusted": True}
     try:
-        return {**out, **_exchange(ctx, host, ip, port)}
+        return {**out, **_exchange(ctx, host, ip, port, path)}
     except ssl.SSLCertVerificationError as exc:
         out.update(trusted=False, problem=exc.verify_message or "not trusted")
         # Nothing secret is sent, so it is safe to look at the page behind a certificate we do not trust.
         ctx = ssl.create_default_context()
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
-        return {**out, **_exchange(ctx, host, ip, port)}
+        return {**out, **_exchange(ctx, host, ip, port, path)}
 
 
-def _exchange(ctx: ssl.SSLContext, host: str, ip: str, port: int) -> dict:
+def _exchange(ctx: ssl.SSLContext, host: str, ip: str, port: int, path: str) -> dict:
     with socket.create_connection((ip, port), timeout=TIMEOUT) as raw, ctx.wrap_socket(raw, server_hostname=host) as s:
         cert = s.getpeercert() or {}
         out: dict = {"tls": s.version()}
         if cert.get("notAfter"):
             out["expires"] = datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]),
                                                     timezone.utc).replace(tzinfo=None)
-        s.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: website-check\r\nAccept: text/html\r\n"
+        s.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: website-check\r\nAccept: text/html\r\n"
                   "Connection: close\r\n\r\n".encode())
         try:
             r = http.client.HTTPResponse(s)
@@ -276,19 +286,25 @@ def check_web(domain: str) -> tuple[list[Found], dict]:
             "Someone who types the address without https:// stays on a connection that others can read.",
             "Redirect every http:// address to https://.")
     # Judge the page visitors end up on, not a redirect on the way there.
-    for _ in range(3):
+    path = "/"
+    for _ in range(4):
         loc = (r.get("headers") or {}).get("location", "")
-        m = re.match(r"^https://([^/:?#]+)(?:[/?#]|$)", loc.lower())
-        if r.get("status") not in (301, 302, 303, 307, 308) or not m or m[1] == host:
+        if r.get("status") not in (301, 302, 303, 307, 308) or not loc:
             break
-        nxt = m[1]
+        to = urlsplit(urljoin(f"https://{host}{path}", loc))
+        nxt = (to.hostname or "").rstrip(".")
+        if to.scheme != "https" or not nxt or to.port not in (None, 443):
+            break
         if nxt != domain and not nxt.endswith("." + domain):
             return out, {**facts, "redirects_to": nxt}
-        ips = public_addresses(nxt)
-        if not ips:
-            break
+        path = quote(to.path or "/", safe="/%:@!$&'()*+,;=~-._") + (f"?{quote(to.query, safe='/%:@!$&()*+,;=~-._?')}" if to.query else "")
+        if nxt != host:
+            ips = public_addresses(nxt)
+            if not ips:
+                break
+            ip = ips[0]
         try:
-            r = tls_get(nxt, ips[0])
+            r = tls_get(nxt, ip, path=path)
         except (OSError, ssl.SSLError):
             break
         host = facts["website"] = nxt
@@ -310,6 +326,10 @@ def check_web(domain: str) -> tuple[list[Found], dict]:
 # ---------------------------------------------------------------- running it
 def check(db: Session, tenant: Tenant, domain: str) -> dict:
     found, facts, notes, unsure = [], {}, [], []
+    try:
+        lookup(domain, "SOA", must_exist=True)
+    except (LookupFailed, CheckError) as exc:
+        return store(db, tenant, "domains", f"domain:{domain}", [], {}, [f"Not checked: {exc}."], ("mail:", "web:"), ok=False)
     for prefix, fn in (("mail:", check_email), ("web:", check_web)):
         try:
             f, x = fn(domain)

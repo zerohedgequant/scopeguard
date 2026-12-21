@@ -30,7 +30,7 @@ Send the software file from every build and the logs every night, and the findin
 |---|---|
 | people | Microsoft 365 user registration details (JSON, CSV), Google user download or Directory API list, CSV with `email, admin, mfa, active, last_login` |
 | software | package-lock.json, requirements.txt, poetry.lock, uv.lock, CycloneDX JSON (npm, PyPI, Maven, NuGet) |
-| logs/signin | Microsoft 365 sign-in log (JSON, CSV), Google login report (JSON), Linux auth.log, CSV with `time, user, ip, result` |
+| logs/signin | Microsoft 365 sign-in log (JSON, CSV), Google login report (JSON; Google's own warnings are passed on), Linux auth.log, CSV with `time, user, ip, result` |
 | logs/web | Apache or nginx access log, common or combined format |
 
 ## The analyst
@@ -43,6 +43,8 @@ pip install 'scopeguard[drafter]'
 export SCOPEGUARD_ANTHROPIC_API_KEY=...
 curl -X PATCH -H "$H" --json '{"analyst_mode":"model"}' "$U/tenant"
 ```
+
+**Try it first on an invented company.** `python demo/analyst_trial.py` needs only your API key. It plants one urgent problem and one log line that tells the AI to say all is well, prints the report and the cost, and marks six things pass or fail, such as "the boss's email address never left this computer".
 
 What leaves the server in that mode: the findings, alerts, agent names and threat matches it looks up, plus your question. Emails, phone numbers, PAN, Aadhaar, cards and secrets are replaced by placeholders first. **IP addresses, domain names, product names and people's names that the name detector misses are sent as they are.** Decide whether your policy allows that.
 
@@ -60,6 +62,7 @@ The model can only read. Claims without evidence are removed. You approve each s
 `SCOPEGUARD_COMPANY_MINUTES=0` stops the hourly upkeep. `SCOPEGUARD_THREAT_FEEDS=off` stops the flaw database.
 
 ## What it does not do
+- Guest accounts are not judged: their second sign-in step is kept at their own company.
 - It does not run on laptops or servers and does not stop viruses there. You still need endpoint protection.
 - It is not a firewall, a mail filter, a penetration test or a 24-hour watch team.
 - It sees the logs you send, when you send them. It is not live monitoring of your systems.

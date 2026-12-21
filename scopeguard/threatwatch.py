@@ -219,7 +219,7 @@ def parse_rss(raw: bytes) -> list[dict]:
     if b"<!DOCTYPE" in head or b"<!ENTITY" in raw.upper():
         raise FeedError("RSS with a DOCTYPE or entities is refused")
     try:
-        root = ET.fromstring(raw)
+        root = ET.fromstring(raw)  # nosec B314: DTDs and entities are refused above
     except ET.ParseError as exc:
         raise FeedError(f"not valid RSS: {exc}") from None
     out = []

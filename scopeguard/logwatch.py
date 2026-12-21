@@ -46,7 +46,7 @@ WEB_LOGIN_TRIES, WEB_LOGIN_WINDOW = 30, timedelta(minutes=10)
 # "stay signed in?"), so only codes that mean a wrong password or a refused prompt count.
 ENTRA_BAD_PASSWORD = {"50126", "50053", "50034", "50056", "50064"}
 ENTRA_MFA_REFUSED = {"500121"}
-OLD_PROTOCOLS = {"imap4", "pop3", "authenticated smtp", "other clients", "exchange activesync", "mapi over http",
+OLD_PROTOCOLS = {"imap4", "pop3", "authenticated smtp", "other clients", "exchange activesync", "mapi", "mapi over http",
                  "exchange web services", "exchange online powershell", "autodiscover", "offline address book",
                  "outlook anywhere (rpc over http)", "imap", "pop", "smtp"}
 
@@ -56,7 +56,7 @@ class SignIn:
     at: datetime
     user: str
     ip: str
-    result: str  # ok | bad_password | mfa_refused | other
+    result: str  # ok | bad_password | mfa_refused | other | warning:<what the provider said>
     country: str = ""
     client: str = ""
 
@@ -159,6 +159,20 @@ def _row(r: dict) -> SignIn | None:
 
 
 GOOGLE = {"login_success": "ok", "login_failure": "bad_password"}
+# Google decides these itself and knows more than the log shows, so one is enough.
+GOOGLE_WARNINGS = {
+    "suspicious_login": "a suspicious sign-in was blocked",
+    "suspicious_login_less_secure_app": "a suspicious sign-in from an old app was blocked",
+    "suspicious_programmatic_login": "a suspicious sign-in by a program was blocked",
+    "user_signed_out_due_to_suspicious_session_cookie": "signed out because of a suspicious session",
+    "account_disabled_password_leak": "account closed because someone else knows the password",
+    "account_disabled_hijacked": "account closed because it looks taken over",
+    "account_disabled_spamming": "account closed for sending spam",
+    "account_disabled_spamming_through_relay": "account closed for sending spam through the relay",
+    "gov_attack_warning": "may be a target of a government-backed attack",
+    "email_forwarding_out_of_domain": "mail is now forwarded outside the company",
+    "2sv_disable": "the second sign-in step was switched off",
+}
 
 
 def _google(doc: dict) -> list[SignIn | None]:
@@ -168,11 +182,18 @@ def _google(doc: dict) -> list[SignIn | None]:
             out.append(None)
             continue
         at = parse_time(str((a.get("id") or {}).get("time") or ""))
-        user, ip = (a.get("actor") or {}).get("email"), _ip(str(a.get("ipAddress") or ""))
+        actor, ip = (a.get("actor") or {}).get("email"), _ip(str(a.get("ipAddress") or ""))
         for e in a.get("events") or []:
-            kind = GOOGLE.get(e.get("name")) if isinstance(e, dict) else None
-            if kind:
-                out.append(SignIn(at, clean(str(user), 200).lower(), ip, kind) if at and user and ip else None)
+            if not isinstance(e, dict):
+                continue
+            name, user = e.get("name"), actor
+            if name in GOOGLE_WARNINGS:
+                # Some warnings name the account in a parameter instead of as the actor.
+                user = next((p.get("value") for p in e.get("parameters") or [] if isinstance(p, dict)
+                             and p.get("name") == "affected_email_address"), None) or user
+                out.append(SignIn(at, clean(str(user), 200).lower(), ip or "", f"warning:{name}") if at and user else None)
+            elif name in GOOGLE:
+                out.append(SignIn(at, clean(str(user), 200).lower(), ip, GOOGLE[name]) if at and user and ip else None)
     return out
 
 
@@ -324,6 +345,18 @@ def find_signin_attacks(events: list[SignIn]) -> list[Found]:
                          "Prompts only appear after the right password, so the password is already stolen.",
                          "Change these passwords now and switch to prompts that show a number to type in.",
                          {"accounts": sorted(tired)[:1000]}, max(mfa[u][-1] for u in tired)))
+
+    warned = [e for e in events if e.result.startswith("warning:")]
+    if warned:
+        lines = Counter(f"{e.user}: {GOOGLE_WARNINGS[e.result[8:]]}" for e in warned)
+        out.append(Found("provider-warning", "Google itself warned about these accounts",
+                         f"{len({e.user for e in warned})} account(s)", "high",
+                         "Google sees signs that are not in the log, such as known attacker devices and leaked passwords.",
+                         "Ask each person whether it was them. If not, change the password, sign the account out everywhere "
+                         "and check its mail forwarding.",
+                         {"accounts": sorted({e.user for e in warned})[:1000],
+                          "warnings": [f"{k} ({n} times)" if n > 1 else k for k, n in lines.most_common(200)]},
+                         max(e.at for e in warned)))
 
     old = [e for e in events if e.result == "ok" and e.client.lower() in OLD_PROTOCOLS]
     if old:

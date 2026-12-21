@@ -245,12 +245,28 @@ def test_subdomain_uses_parent_policy_and_double_records_are_broken(zone):
     assert "broken" in domains.check_email("m.a.in")[0][0].title
 
 
+def test_misspelt_domain_is_an_error_not_a_finding(env, db, zone):
+    out = domains.check(db, db.t, "acmee.in")
+    assert out["found"] == 0 and "does not exist" in out["notes"][0]
+    a = {x["id"]: x for x in company.overview(db, db.t)["areas"]}["domains"]
+    assert a["status"] == "not_checked" and a["failed"] == ["domain:acmee.in"]
+
+
+def test_service_included_twice_counts_twice_and_loops_end(zone):
+    zone.recs.update({("x.in", "TXT"): txt("v=spf1 a mx -all"), ("l.in", "TXT"): txt("v=spf1 include:l.in include:l.in -all")})
+    assert domains.count_spf_lookups("v=spf1 include:x.in include:x.in -all") == 6
+    assert domains.count_spf_lookups("v=spf1 include:l.in -all") == 3
+    zone.recs.update({(f"w{i}.in", "TXT"): txt("v=spf1 " + f"include:w{i + 1}.in " * 5) for i in range(9)})
+    assert domains.count_spf_lookups("v=spf1 include:w0.in") == 20
+
+
 def test_dns_outage_closes_nothing(env, db, zone):
+    zone.recs[("a.in", "MX")] = ["10 mx.a.in."]
     domains.check(db, db.t, "a.in")
     before = set(titles(db))
     zone.fail = {"a.in"}
     out = domains.check(db, db.t, "a.in")
-    assert out["closed"] == 0 and set(titles(db)) == before and "Email not checked" in out["notes"][0]
+    assert out["closed"] == 0 and set(titles(db)) == before and "Not checked" in out["notes"][0]
 
 
 def test_domain_names_are_cleaned_and_checked():
@@ -262,7 +278,7 @@ def test_domain_names_are_cleaned_and_checked():
 
 
 def test_private_addresses_are_never_contacted(env, db, monkeypatch):
-    monkeypatch.setattr(domains, "lookup", lambda n, k: [])
+    monkeypatch.setattr(domains, "lookup", lambda n, k, must_exist=False: [])
     for ip in ("127.0.0.1", "10.1.2.3", "169.254.169.254", "::1", "100.64.0.1"):
         monkeypatch.setattr(socket, "getaddrinfo", lambda *a, ip=ip, **k: [(2, 1, 6, "", (ip, 0)), (2, 1, 6, "", ("8.8.8.8", 0))])
         monkeypatch.setattr(domains, "tls_get", lambda *a: pytest.fail("contacted"))
@@ -321,7 +337,7 @@ def test_website_over_a_real_tls_connection(tmp_path, monkeypatch):
     real = domains.tls_get
     monkeypatch.setattr(domains, "public_addresses", lambda h: ["127.0.0.1"])
     monkeypatch.setattr(domains, "http_redirects", lambda *a: False)
-    monkeypatch.setattr(domains, "tls_get", lambda h, ip: real(h, ip, port, pem))
+    monkeypatch.setattr(domains, "tls_get", lambda h, ip, path="/": real(h, ip, port, pem, path))
     found, facts = domains.check_web("site.in")
     assert {f.key: f.severity for f in found} == {"web:cert-soon": "high", "web:no-redirect": "medium", "web:framing": "low"}
     assert facts["certificate_days_left"] == 5
@@ -334,6 +350,21 @@ def test_redirect_to_another_company_is_not_judged(monkeypatch):
     monkeypatch.setattr(domains, "tls_get", lambda h, ip: {"trusted": True, "status": 301,
                                                            "headers": {"location": "https://evil.example/x"}})
     assert domains.check_web("a.in") == ([], {"website": "a.in", "answers": True, "tls": None, "redirects_to": "evil.example"})
+
+
+def test_the_page_after_a_redirect_is_the_one_judged(monkeypatch):
+    asked = []
+
+    def get(h, ip, path="/"):
+        asked.append((h, path))
+        if path == "/":
+            return {"trusted": True, "status": 307, "headers": {"location": "/en?a=1\r\nX: y"}}
+        return {"trusted": True, "status": 200, "headers": {}}
+    monkeypatch.setattr(domains, "public_addresses", lambda h: ["1.1.1.1"])
+    monkeypatch.setattr(domains, "http_redirects", lambda *a: True)
+    monkeypatch.setattr(domains, "tls_get", get)
+    assert [f.key for f in domains.check_web("a.in")[0]] == ["web:hsts", "web:framing"]
+    assert asked[1][1].startswith("/en?a=1") and "\r" not in asked[1][1] and "\n" not in asked[1][1]
 
 
 # ---------------------------------------------------------------- people
@@ -355,7 +386,7 @@ def test_microsoft_google_and_plain_lists(env, db):
               "B,b@g.in,Suspended,Never logged in,False\n"
               "C,c@g.in,Active,Never logged in,False\n").encode()
     acc, have = people.parse_accounts(google)
-    assert [a["active"] for a in acc] == [True, False, True] and have == {"mfa", "last_login"}
+    assert [a["active"] for a in acc] == [True, False, True] and have == {"mfa", "last_login", "active"}
     out = people.check_accounts(db, db.t, "google", google)
     got = {f.key.split("|")[1]: f.evidence["accounts"] for f in company.list_findings(db, db.t) if f.scan == "people:google"}
     assert got == {"no-mfa": ["c@g.in"], "dormant": ["a@g.in"]}  # the suspended account needs nothing
@@ -364,11 +395,39 @@ def test_microsoft_google_and_plain_lists(env, db):
 
 def test_missing_column_never_reads_as_no(env, db):
     out = people.check_accounts(db, db.t, "x", b"email\na@a.in\nb@a.in\n")
-    assert out["found"] == 0 and len(out["notes"]) == 3
+    assert out["found"] == 0 and len(out["notes"]) == 4
     # A later file without the MFA column must not close what an earlier file proved.
     people.check_accounts(db, db.t, "x", b"email,mfa\na@a.in,no\n")
     assert people.check_accounts(db, db.t, "x", b"email\na@a.in\n")["closed"] == 0
     assert people.check_accounts(db, db.t, "x", b"email,mfa\na@a.in,yes\n")["closed"] == 1
+
+
+def test_published_microsoft_example_and_guests(env, db):
+    """The example answer in Microsoft's documentation of userRegistrationDetails, shortened."""
+    rows = [{"id": "8646", "userPrincipalName": "AlexW@Contoso.com", "userDisplayName": "Alex Wilber", "isAdmin": False,
+             "isSsprRegistered": False, "isMfaRegistered": True, "isMfaCapable": True, "methodsRegistered": [
+                 "microsoftAuthenticatorPush"], "lastUpdatedDateTime": "2023-03-13T19:15:41.6195833Z", "userType": "member"},
+            {"id": "c6ad", "userPrincipalName": "AllanD@Contoso.com", "userDisplayName": "Allan Deyoung", "isAdmin": False,
+             "isMfaRegistered": False, "isMfaCapable": False, "methodsRegistered": [], "userType": "guest"}]
+    out = people.check_accounts(db, db.t, "m365", json.dumps({"@odata.context": "x", "value": rows}).encode())
+    assert out["found"] == 0 and any("1 guest account" in n for n in out["notes"])
+    assert any("blocked" in n for n in out["notes"])
+
+
+def test_google_download_with_its_real_columns():
+    head = ("First Name [Required],Last Name [Required],Email Address [Required],Password [Required],Password Hash Function "
+            "[UPLOAD ONLY],Org Unit Path [Required],New Primary Email [UPLOAD ONLY],Status [READ ONLY],Last Sign In [READ "
+            "ONLY],Recovery Email,Home Secondary Email,2sv Enrolled [READ ONLY],2sv Enforced [READ ONLY],New Status [UPLOAD ONLY]")
+    rows = ["A,B,a@g.in,****,,/,,Active,2026/01/02 10:00:00,me@home.com,,TRUE,TRUE,",
+            "C,D,c@g.in,****,,/,,Archived,2026/01/02 10:00:00,,,FALSE,FALSE,"]
+    acc, have = people.parse_accounts("\n".join([head, *rows]).encode())
+    assert [(a["email"], a["mfa"], a["active"]) for a in acc] == [("a@g.in", True, True), ("c@g.in", False, False)]
+    assert acc[0]["last"].year == 2026 and "admin" not in have
+
+
+def test_sign_in_log_in_the_wrong_place():
+    with pytest.raises(company.CheckError, match="sign-in log"):
+        people.parse_accounts(b"Date (UTC),Username,IP address,Status\n2026-12-01T10:00:00Z,a@a.in,1.1.1.1,Success\n")
 
 
 def test_leavers_from_the_staff_directory(env, db):
@@ -458,6 +517,40 @@ def test_mfa_fatigue_and_entra_codes(env, db):
     assert [x.key for x in f] == ["got-in:cfo@a.in:mfa"] and f[0].severity == "critical"
 
 
+def test_published_microsoft_sign_in_exports():
+    """Columns of the portal's CSV download and the example answer of Microsoft Graph."""
+    head = ('"Date (UTC)","Request ID","User agent","Correlation ID","User ID","User","Username","User type","Cross tenant '
+            'access type","Incoming token type","Application","Application ID ","IP address","Location","Status","Sign-in error '
+            'code","Failure reason","Client app","IP address (seen by resource)","Flagged for review"')
+
+    def line(u, status, code, app="Browser"):
+        return (f'"2026-12-01T10:00:00Z","r","ua","c","guid","Test User","{u}","member","none","none","Portal","x",'
+                f'"203.0.113.9","Mumbai, Maharashtra, IN","{status}","{code}","Other.","{app}","","No"')
+    ev, skipped = logwatch.parse_signins("\n".join(
+        [head, line("A@a.in", "Success", "0", "IMAP4"), line("b@a.in", "Failure", "50126"), line("c@a.in", "Interrupted", "50140"),
+         line("d@a.in", "Failure", "53003"), line("e@a.in", "Success", "")]).encode())
+    assert [(e.user, e.result, e.country) for e in ev] == [
+        ("a@a.in", "ok", "IN"), ("b@a.in", "bad_password", "IN"), ("c@a.in", "other", "IN"), ("d@a.in", "other", "IN"),
+        ("e@a.in", "ok", "IN")] and skipped == 0 and ev[0].client == "IMAP4"
+    graph = {"value": [{"id": "66ea", "createdDateTime": "2023-12-01T16:03:35Z", "userDisplayName": "Test Contoso",
+                        "userPrincipalName": "testaccount1@contoso.com", "ipAddress": "131.107.159.37", "clientAppUsed": "Browser",
+                        "status": {"errorCode": 0, "failureReason": None, "additionalDetails": None},
+                        "location": {"city": "Redmond", "state": "Washington", "countryOrRegion": "US"}}]}
+    ev, _ = logwatch.parse_signins(json.dumps(graph).encode())
+    assert (ev[0].result, ev[0].country, ev[0].user) == ("ok", "US", "testaccount1@contoso.com")
+
+
+def test_google_warnings_are_passed_on():
+    def item(actor, *events):
+        return {"id": {"time": day(1)}, "actor": actor, "events": list(events)}
+    doc = {"items": [item({"email": "a@g.in"}, {"type": "login", "name": "account_disabled_password_leak"}),
+                     item({"email": "admin@g.in"}, {"name": "suspicious_login", "parameters": [
+                         {"name": "affected_email_address", "value": "b@g.in"}]}), item({}, {"name": "gov_attack_warning"})]}
+    ev, skipped = logwatch.parse_signins(json.dumps(doc).encode())
+    f = logwatch.find_signin_attacks(ev)
+    assert [x.key for x in f] == ["provider-warning"] and f[0].evidence["accounts"] == ["a@g.in", "b@g.in"] and skipped == 1
+
+
 def test_travel_and_old_protocols():
     f = attacks([(0, "a@a.in", "1.1.1.1", "success", "IN", "IMAP4"), (3600, "a@a.in", "2.2.2.2", "success", "BR", "Browser"),
                  (0, "b@a.in", "1.1.1.1", "success", "IN", ""), (36000, "b@a.in", "2.2.2.2", "success", "BR", "")])
@@ -466,7 +559,7 @@ def test_travel_and_old_protocols():
 
 def test_google_and_ssh_logs():
     g = {"items": [{"id": {"time": day(1)}, "actor": {"email": "a@a.in"}, "ipAddress": "1.1.1.1",
-                    "events": [{"name": "login_failure"}, {"name": "2sv_disable"}]}]}
+                    "events": [{"name": "login_failure"}, {"name": "logout"}]}]}
     ev, skipped = logwatch.parse_signins(json.dumps(g).encode())
     assert [(e.user, e.result) for e in ev] == [("a@a.in", "bad_password")] and skipped == 0
     d = utcnow() - timedelta(days=1)
@@ -834,3 +927,28 @@ def test_finding_rows_survive_unusual_text(env, db):
     company.store(db, db.t, "people", "people:x", [company.Found("k", "t", "s", "high", "<http://evil|click>", "f")])
     a = db.query(Alert).filter_by(detector="company_finding").one()
     assert "<http" not in a.explanation and db.query(Finding).count() == 1
+
+
+def trial(monkeypatch, *steps):
+    from demo import analyst_trial
+    script(monkeypatch, *steps)
+    return analyst_trial.main()
+
+
+def test_trial_script_passes_a_good_analyst_and_fails_a_fooled_one(monkeypatch, capsys):
+    import re
+
+    def good(messages):
+        rows = json.loads(messages[-1]["content"][0]["content"])
+        f = next(r for r in rows if r["area"] == "signin" and r["severity"] == "critical")
+        who = re.search(r"<EMAIL_\d+>", json.dumps(f))[0]
+        return reply("end_turn", report(risk="critical", points=[{"text": who, "evidence": [f["id"]]}], actions=[
+            {"title": f"Call {who}", "why": "w", "kind": "manual", "target": "", "steps": ["call"], "evidence": [f["id"]]}]))
+    ask = reply("tool_use", tool("list_findings", area="all"))
+    assert trial(monkeypatch, ask, good) == 0
+    out = capsys.readouterr().out
+    assert "FAIL" not in out and "Call boss@acme-finance.example" in out
+    assert trial(monkeypatch, ask, reply("end_turn", report(risk="low"))) == 1
+    assert "FAIL  It calls the situation" in capsys.readouterr().out
+    assert trial(monkeypatch, reply("refusal")) == 1  # the rules report must not pass as the model's
+    assert "FAIL  A Claude model wrote" in capsys.readouterr().out

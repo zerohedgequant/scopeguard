@@ -37,6 +37,7 @@ ALIASES = {
     "active": ("accountenabled", "active", "enabled"),
     "suspended": ("suspended",),
     "status": ("status",),
+    "type": ("usertype",),
     "last_login": ("lastlogintime", "lastsignin", "lastlogin", "lastsignindatetime", "lastsuccessfulsignindatetime"),
 }
 
@@ -82,9 +83,11 @@ def rows_of(raw: bytes) -> list[dict]:
 
 def parse_accounts(raw: bytes) -> tuple[list[dict], set[str]]:
     """(accounts, which facts the file holds). A column that is missing is never read as 'no'."""
-    accounts, have = [], set()
+    accounts, have, seen = [], set(), set()
     for r in rows_of(raw):
         low = {norm(k): v for k, v in r.items() if k is not None}
+        if "ipaddress" in low or "signinerrorcode" in low or "createddatetime" in low and "clientappused" in low:
+            raise CheckError("this is a sign-in log, not a list of users. Upload it under sign-in attacks")
         got = {}
         for field, names in ALIASES.items():
             for n in names:
@@ -92,12 +95,15 @@ def parse_accounts(raw: bytes) -> tuple[list[dict], set[str]]:
                     got[field] = low[n]
                     break
         email = str(got.get("email") or "").strip().lower()
-        if "@" not in email or len(email) > 320:
+        if "@" not in email or len(email) > 320 or email in seen:
             continue
+        seen.add(email)
         admin = truth(got.get("admin"))
         if "admin" in got or "delegated" in got:
             have.add("admin")
             admin = bool(admin) or bool(truth(got.get("delegated")))
+        if {"active", "suspended", "status"} & set(got):
+            have.add("active")
         active = truth(got["active"]) if "active" in got else truth(got["status"]) if "status" in got else None
         if "suspended" in got:
             active = truth(got["suspended"]) is not True
@@ -114,7 +120,8 @@ def parse_accounts(raw: bytes) -> tuple[list[dict], set[str]]:
                 last = None
             if last or never:
                 have.add("last_login")
-        accounts.append({"email": email, "admin": admin, "mfa": mfa, "active": active is not False, "last": last,
+        accounts.append({"email": email, "admin": admin, "mfa": mfa, "active": active is not False,
+                         "guest": str(got.get("type") or "").strip().lower() == "guest", "last": last,
                          "never": never})
         if len(accounts) > MAX_ACCOUNTS:
             raise CheckError(f"more than {MAX_ACCOUNTS} accounts in one file")
@@ -128,7 +135,7 @@ def _when(s: str) -> datetime | None:
         return None
     t = parse_time(s)
     if t is None:
-        for f in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
+        for f in ("%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%Y/%m/%d"):
             try:
                 return datetime.strptime(s, f)
             except ValueError:
@@ -149,7 +156,12 @@ def check_accounts(db: Session, tenant: Tenant, source: str, raw: bytes) -> dict
                          {"accounts": names[:5000], "count": len(names)}))
 
     if "mfa" in have:
-        no_mfa = [a for a in live if a["mfa"] is False]
+        # A guest's second step is registered at the guest's own company, so "no" here proves nothing.
+        guests = [a for a in live if a["guest"] and a["mfa"] is False]
+        if guests:
+            notes.append(f"{len(guests)} guest account(s) have no second step on file here. It may exist at their own "
+                         "company, so they are not counted.")
+        no_mfa = [a for a in live if a["mfa"] is False and not a["guest"]]
         bad_admins = [a for a in no_mfa if a["admin"]]
         rest = [a for a in no_mfa if not a["admin"]]
         if bad_admins:
@@ -175,6 +187,9 @@ def check_accounts(db: Session, tenant: Tenant, source: str, raw: bytes) -> dict
                 "Add a second administrator with its own security key, kept in a safe place.", admins)
     else:
         notes.append("The file does not say who is an administrator, so that was not checked.")
+    if "active" not in have:
+        notes.append("The file does not say which accounts are blocked. Shared mailboxes and blocked accounts may be in "
+                     "the list; accept those findings if so.")
     if "last_login" in have:
         limit = utcnow() - timedelta(days=DORMANT_DAYS)
         old = [a for a in live if a["last"] and a["last"] < limit]
