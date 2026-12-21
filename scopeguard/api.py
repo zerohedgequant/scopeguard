@@ -48,6 +48,9 @@ PERMISSIONS = [
     ("POST", "/v1/threat-watch/sync", {"admin", "compliance", "analyst"}),
     ("PATCH", "/v1/threat-matches/", {"admin", "compliance", "analyst"}),
     ("POST", "/v1/stack", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/company/", {"admin", "compliance", "analyst"}),
+    ("PATCH", "/v1/findings/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/cases", {"admin", "compliance", "analyst"}),  # approving an action also needs that action's role
 ]
 
 
@@ -144,6 +147,7 @@ class TenantPatch(BaseModel):
     burst_quarantine: bool | None = None
     threat_response: str | None = None
     autorun_guard: str | None = None
+    analyst_mode: str | None = Field(default=None, pattern="^(rules|model)$")
     changed_by: str = "admin"
 
     @field_validator("injection_guard")
@@ -201,7 +205,7 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
             "injection_guard": t.injection_guard or "block", "block_tool_drift": bool(t.block_tool_drift),
             "burst_threshold": t.burst_threshold if t.burst_threshold is not None else 10,
             "burst_quarantine": bool(t.burst_quarantine), "threat_response": t.threat_response or "shield",
-            "autorun_guard": t.autorun_guard or "alert"}
+            "autorun_guard": t.autorun_guard or "alert", "analyst_mode": t.analyst_mode or "rules"}
 
 
 @router.patch("/tenant")

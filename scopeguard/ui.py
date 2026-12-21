@@ -5,7 +5,9 @@ process. Every value from the API goes through esc() before reaching the DOM:
 resource URIs are chosen by agents, and an agent steered by prompt injection
 could otherwise plant <script> in a compliance officer's browser.
 """
-PAGE = r"""<!doctype html>
+from .company_ui import HTML, JS
+
+_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>ScopeGuard</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -28,12 +30,16 @@ a{color:#8ab4ff}h3{font-size:14px;margin:16px 0 4px}
 .card{overflow-x:auto}#threats{color:var(--fg)}
 @media(max-width:800px){main{grid-template-columns:minmax(0,1fr)}header{flex-wrap:wrap}header input{min-width:0}.wide td,.wide th{display:block;border:0;padding:2px 6px}.wide th{display:none}.wide tr{display:block;border-bottom:1px solid var(--line);padding:8px 0}}
 .chain-ok{color:var(--ok)}.chain-bad{color:var(--bad)}
+.act_now{background:#3d1718;color:var(--bad)}.improve,.out_of_date,.running{background:#3a2e12;color:var(--warn)}.ok,.done{background:#163828;color:var(--ok)}.not_checked{background:#222838;color:var(--mut)}
+.areas{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;margin:12px 0}.area{border:1px solid var(--line);border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:6px}.area button{align-self:flex-start;margin-top:auto}
+dialog{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;max-width:min(680px,94vw);width:100%}dialog::backdrop{background:#0009}
+textarea,input.w,select{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:8px;font:inherit}label{display:block;margin:10px 0 4px}ol,ul{margin:6px 0;padding-left:20px}summary{cursor:pointer}
 </style></head><body>
 <header><h1>ScopeGuard</h1><input id="key" type="password" placeholder="Admin key (sg_admin_...)"><button onclick="save()">Load</button><span id="chain" class="mut"></span></header>
 <main>
 <section><div class="card"><h2>Task Contracts</h2><div id="tasks" class="mut">Enter your admin key.</div></div>
 <div class="card"><h2>Pending wall-crossing approvals</h2><div id="approvals" class="mut">-</div></div></section>
-<section style="min-width:0"><div class="card"><h2>Threat Watch: attacks reported worldwide</h2><div id="threats" class="mut">-</div></div>
+<section style="min-width:0">__COMPANY__<div class="card"><h2>Threat Watch: attacks reported worldwide</h2><div id="threats" class="mut">-</div></div>
 <div class="card"><h2>Timeline: allowed scope vs actual access</h2><div id="timeline" class="mut">Pick a task.</div></div>
 <div class="card"><h2>Alerts</h2><div id="alerts" class="mut">-</div></div></section>
 </main>
@@ -48,6 +54,7 @@ async function load(){
  const tasks=await api('/v1/tasks');document.getElementById('tasks').innerHTML=tasks.map(t=>`<div class="task" onclick="show('${esc(t.id)}',this)"><div>${esc(t.purpose)}</div><div class="mut"><code>${esc(t.id)}</code> · ${esc(t.status)} · reads ${t.reads_so_far}/${t.max_reads}</div></div>`).join('')||'No tasks yet.';
  const ap=await api('/v1/approvals?status=pending');document.getElementById('approvals').innerHTML=ap.map(a=>`<div style="margin-bottom:8px"><b>${esc(a.groups[0])} ⟷ ${esc(a.groups[1])}</b><div class="mut"><code>${esc(a.resource_uri)}</code></div><button onclick="decide('${esc(a.id)}','approve')">Approve 1h</button> <button onclick="decide('${esc(a.id)}','deny')">Deny</button></div>`).join('')||'None.';
  const al=await api('/v1/alerts');document.getElementById('alerts').innerHTML=al.length?`<table><tr><th>Severity</th><th>Detector</th><th>Explanation</th><th>Status</th></tr>${al.map(a=>`<tr><td><span class="pill ${a.severity==='critical'||a.severity==='high'?'deny':'flag'}">${esc(a.severity)}</span></td><td><code>${esc(a.detector)}</code></td><td>${esc(a.explanation)}</td><td>${esc(a.status)}</td></tr>`).join('')}</table>`:'None.';
+ company().catch(e=>{document.getElementById('company').textContent='Could not load ('+e.message+').'});
  threats().catch(e=>{document.getElementById('threats').textContent='Could not load ('+e.message+').'});
 }
 const VERDICT={blocks:'Blocks it',limits:'Limits damage',watches:'Early warning',outside:'Not covered',unknown:'No claim'};
@@ -70,5 +77,8 @@ async function show(id,el){document.querySelectorAll('.task').forEach(x=>x.class
  document.getElementById('timeline').innerHTML=`<div class="row"><div><div class="mut">Purpose</div>${esc(c.purpose)}</div><div><div class="mut">Allowed scopes</div>${c.allowed_scopes.map(s=>`<code>${esc(s)}</code>`).join('<br>')}</div><div><div class="mut">Ceiling</div>${esc(c.sensitivity_ceiling)}</div><div><div class="mut">Taint set</div>${esc(c.touched_groups.join(', ')||'-')}</div><div><div class="mut">Status</div>${esc(c.status)}</div></div>
  <table style="margin-top:12px"><tr><th>#</th><th>Time (UTC)</th><th>Action</th><th>Resource</th><th>Sensitivity</th><th>Decision</th><th>Why</th></tr>
  ${t.events.map(e=>`<tr><td>${e.seq}</td><td class="mut">${esc(e.ts.slice(11,19))}</td><td>${esc(e.kind==='admin'?e.action:(e.tool||e.action))}</td><td><code>${esc(e.resource_uri||'')}</code>${e.snippet_redacted?`<div class="mut"><code>${esc(e.snippet_redacted)}</code></div>`:''}</td><td>${esc(e.resource_sensitivity||'')}</td><td>${pill(e.decision)}</td><td>${esc((e.reasons||[]).join(', '))}</td></tr>`).join('')}</table>`}
+__COMPANY_JS__
 if(KEY)load();
 </script></body></html>"""
+
+PAGE = _PAGE.replace("__COMPANY__", HTML).replace("__COMPANY_JS__", JS)

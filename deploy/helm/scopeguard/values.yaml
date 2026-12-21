@@ -33,6 +33,8 @@ secretEnvFrom: ""
 extraEnv: {}
   # SCOPEGUARD_OPENAI_BASE_URL: https://api.openai.com/v1
   # SCOPEGUARD_THREAT_FEEDS: "off"      # kev,osv,news (default) or off
+  # SCOPEGUARD_COMPANY_MINUTES: "0"     # stops daily domain checks and the flaw database
+  # SCOPEGUARD_ANALYST_MODEL: "claude-opus-5-5"  # only used when a tenant sets analyst_mode=model
 
 service:
   type: ClusterIP

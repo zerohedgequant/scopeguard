@@ -81,6 +81,9 @@ class Tenant(Base):
     autorun_guard: Mapped[str] = mapped_column(String, default="alert")
     # Protection packs switched on (packs.py): {pack id: {"by", "at"}}, plus the settings from before.
     packs: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Security analyst (analyst.py): rules (default: nothing leaves this server) | model (a Claude model
+    # investigates; personal data is swapped for placeholders before it is sent).
+    analyst_mode: Mapped[str] = mapped_column(String, default="rules")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -498,6 +501,80 @@ class FeedState(Base):
     cursor: Mapped[str | None] = mapped_column(String, nullable=True)
     etag: Mapped[str | None] = mapped_column(String, nullable=True)
     items: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class Finding(Base):
+    """One weakness or attack found in the company itself (company.py), not in an AI agent's calls."""
+
+    __tablename__ = "findings"
+    __table_args__ = (UniqueConstraint("tenant_id", "key"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("fnd"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    area: Mapped[str] = mapped_column(String)  # software | domains | people | basics | signin | web
+    scan: Mapped[str] = mapped_column(String)  # which check produced it, e.g. "domain:acme.in"
+    key: Mapped[str] = mapped_column(String)  # stable across re-checks, so a re-check updates the row
+    title: Mapped[str] = mapped_column(String)
+    subject: Mapped[str] = mapped_column(String)
+    severity: Mapped[str] = mapped_column(String)
+    why: Mapped[str] = mapped_column(Text, default="")
+    fix: Mapped[str] = mapped_column(Text, default="")
+    evidence: Mapped[dict] = mapped_column(JSON, default=dict)
+    # open | resolved (by a person, or by a re-check that no longer sees it) | accepted | false_alarm
+    status: Mapped[str] = mapped_column(String, default="open")
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    event_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # log findings: newest event
+    decided_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ScanRun(Base):
+    """The last run of each company check, so 'never checked' and 'failed' never look like 'fine'."""
+
+    __tablename__ = "scan_runs"
+    __table_args__ = (UniqueConstraint("tenant_id", "scan"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("scn"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    area: Mapped[str] = mapped_column(String)
+    scan: Mapped[str] = mapped_column(String)
+    last_try: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_ok: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)  # what was looked at, in numbers
+    notes: Mapped[list] = mapped_column(JSON, default=list)  # what could not be checked, in words
+
+
+class SoftwareItem(Base):
+    """One package version from an uploaded lock file or SBOM."""
+
+    __tablename__ = "software_items"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    scan: Mapped[str] = mapped_column(String, index=True)
+    ecosystem: Mapped[str] = mapped_column(String)
+    name: Mapped[str] = mapped_column(String, index=True)
+    version: Mapped[str] = mapped_column(String)
+    dev: Mapped[bool] = mapped_column(Boolean, default=False)  # build or test only
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Case(Base):
+    """One investigation by the analyst: what it looked at, what it concluded, what it proposes."""
+
+    __tablename__ = "cases"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("cas"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    question: Mapped[str] = mapped_column(Text, default="")
+    opened_by: Mapped[str] = mapped_column(String)
+    status: Mapped[str] = mapped_column(String, default="running")  # running | done | failed
+    engine: Mapped[str] = mapped_column(String, default="rules")  # rules, or the model that wrote it
+    note: Mapped[str] = mapped_column(Text, default="")
+    report: Mapped[dict] = mapped_column(JSON, default=dict)
+    steps: Mapped[list] = mapped_column(JSON, default=list)  # every lookup the model made
+    actions: Mapped[list] = mapped_column(JSON, default=list)
+    usage: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 def make_engine(url: str | None = None):

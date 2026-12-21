@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY pyproject.toml ./
 COPY scopeguard ./scopeguard
-RUN pip install --no-cache-dir . && useradd -r -u 10001 sg && mkdir /data && chown sg /data
+RUN pip install --no-cache-dir ".[drafter]" && useradd -r -u 10001 sg && mkdir /data && chown sg /data
 USER sg
 VOLUME /data
 EXPOSE 8080

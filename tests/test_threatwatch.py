@@ -588,7 +588,7 @@ def test_existing_database_is_upgraded(tmp_path):
     make_engine(url)
     e = create_engine(url)
     with e.begin() as c:
-        for col in ("packs", "threat_response", "autorun_guard"):
+        for col in ("packs", "threat_response", "autorun_guard", "analyst_mode"):
             c.execute(text(f"ALTER TABLE tenants DROP COLUMN {col}"))
         c.execute(text("INSERT INTO tenants (id, name, mode, admin_key_hash, approvals_enabled, default_sensitivity, "
                        "llm_mode, internal_domains, block_unverified_servers, injection_guard, block_tool_drift, "

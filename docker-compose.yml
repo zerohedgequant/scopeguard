@@ -11,6 +11,8 @@ services:
       SCOPEGUARD_SWEEP_SECONDS: "60"
       # Public attack feeds, checked every hour. Set to "off" for no outbound downloads.
       SCOPEGUARD_THREAT_FEEDS: "kev,osv,news"
+      # Daily domain checks and the flaw database (docs/COMPANY_CHECK.md); 0 switches them off
+      SCOPEGUARD_COMPANY_MINUTES: "60"
     restart: unless-stopped
 volumes:
   sgdata: {}

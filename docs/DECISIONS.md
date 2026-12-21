@@ -134,6 +134,27 @@ The default prepares a shield in shadow mode and blocks nothing. `contain` is a 
 ## 44. Packs only tighten, and remember what was there
 Switching a pack off must not leave a customer looser or stricter than before, so the earlier value of each setting is kept until the last pack that needs it is off. A setting a person changed in between is left alone.
 
+## 45. "Not checked" is a status
+A dashboard that starts green teaches people to trust it before it has looked at anything. Every area starts as "not checked". A failed or half-finished check never counts as fine, and a re-check closes only what it could really look at again.
+
+## 46. The flaw database comes to us
+Same reasoning as #39. The software check downloads the whole OSV export for the ecosystems in use (about 280 MB for npm, PyPI, Maven and NuGet together, 21 seconds in our test) and keeps only the records about packages in use. Versions that cannot be compared are named, not guessed.
+
+## 47. Domain checks are passive
+ScopeGuard cannot know whether a customer owns the domain they typed. So it reads public DNS and requests the home page, as any visitor does. It does not look for open ports or hidden files. It contacts public addresses only, and connects to the address it vetted, so this check cannot be used to reach inside the network.
+
+## 48. Logs are read once and not kept
+Sign-in logs are personal data, and storing them would make ScopeGuard a target. We keep the conclusion (account, address, time). The price: an attack split over two uploads can be missed, and one that uses a new address for every try is not recognised.
+
+## 49. A failure is not an attack
+Many Microsoft 365 "failures" are normal steps, and an office shares one address. So only error codes that mean a wrong password or a refused prompt count, an address where five or more people sign in normally is not called a sprayer, and a person who mistypes from their usual address gets "probably forgot", not "critical".
+
+## 50. The analyst looks, a person acts
+The model's tools are read-only. Its claims must point at ids it was really shown, or they are removed. ScopeGuard will carry out only two of its proposals, both of which tighten access (quarantine an agent, switch on a pack), and only after approval by someone whose role could do it by hand. Log lines and headlines are written by strangers, so we assume some will try to instruct the model.
+
+## 51. Messages API with our own loop, not a hosted agent
+A hosted agent service would mean less code. But lenders want the loop, the case and the approval step on their own server, and the approval has to sit between proposal and action. The fixed rules stay as the default and as the fallback, so the product works with no model at all.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.

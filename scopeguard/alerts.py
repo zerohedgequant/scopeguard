@@ -30,7 +30,7 @@ ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vu
                 "injection_suspected", "injection_followup", "hidden_recipient", "tool_drift",
                 "tool_poisoning", "secret_exposed", "attack_burst",
                 "threat_match", "malicious_package", "unpinned_risky_package", "unapproved_git_remote",
-                "autorun_write"}
+                "autorun_write", "company_finding"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -91,7 +91,7 @@ def prefix(uri: str | None) -> str:
 
 
 def explain(event: Event) -> str:
-    if event.source == "threat_watch":  # not an agent's action, so it carries its own sentence
+    if event.source in ("threat_watch", "company_check"):  # not an agent's action, so it carries its own sentence
         return str((event.detail or {}).get("message") or "A reported attack touches something you run.")
     parts = [f"Agent {event.agent_id} -> {event.action} {event.resource_uri or ''} was {event.decision.upper()}."]
     parts += [EXPLAIN.get(r, r) for r in event.reasons]

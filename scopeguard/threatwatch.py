@@ -42,12 +42,13 @@ log = logging.getLogger("scopeguard.threatwatch")
 KEV_URLS = ("https://raw.githubusercontent.com/cisagov/kev-data/main/known_exploited_vulnerabilities.json",
             "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")
 OSV_BASE = "https://osv-vulnerabilities.storage.googleapis.com"
-ECOSYSTEMS = ("npm", "PyPI")
+ECOSYSTEMS = ("npm", "PyPI")  # followed hour by hour
+STORED = ECOSYSTEMS + ("Maven", "NuGet")  # also kept for the software check (inventory.py)
 NEWS_FEEDS = {"BleepingComputer": "https://www.bleepingcomputer.com/feed/",
               "The Hacker News": "https://feeds.feedburner.com/TheHackersNews"}
 
 MAX_BYTES = 40_000_000
-KEV_DAYS = 365  # how far back the catalog is kept
+KEV_DAYS = 365  # how far back the feed shows the catalog
 MATCH_DAYS = 90  # products are matched against attacks reported in this window
 OSV_BACKFILL_DAYS = 30
 OSV_MAX_PER_RUN = 4000
@@ -147,7 +148,7 @@ def store_kev(db: Session, doc: dict, now: datetime | None = None) -> int:
     n = 0
     for v in rows:
         when, cve = parse_time(v.get("dateAdded")), str(v.get("cveID") or "")
-        if when is None or when < oldest or not re.match(r"^CVE-\d{4}-\d{4,}$", cve):
+        if when is None or not re.match(r"^CVE-\d{4}-\d{4,}$", cve):
             continue
         ransom = str(v.get("knownRansomwareCampaignUse", "")).lower() == "known"
         link = next((u for u in (safe_url(x) for x in str(v.get("notes") or "").split(" ; ")) if u), "")
@@ -156,8 +157,10 @@ def store_kev(db: Session, doc: dict, now: datetime | None = None) -> int:
                 published_at=when, severity="critical" if ransom else "high",
                 techniques=["exploited_vulnerability"] + (["ransomware"] if ransom else []), cves=[cve],
                 products=[{"vendor": clean(v.get("vendorProject"), 100), "product": clean(v.get("product"), 200)}],
-                ransomware=ransom, due_date=clean(v.get("dueDate"), 10) or None, listed=True)
-        n += 1
+                ransomware=ransom, due_date=clean(v.get("dueDate"), 10) or None,
+                # Old entries stay out of the feed, but attackers still use Log4Shell: the software check needs them.
+                listed=when >= oldest)
+        n += when >= oldest
     db.commit()
     return n
 
@@ -187,7 +190,7 @@ def store_osv(db: Session, records: list[dict]) -> int:
         for a in o.get("affected") or []:
             pkg = a.get("package") or {}
             eco = str(pkg.get("ecosystem") or "").split(":")[0]
-            if eco not in ECOSYSTEMS or not pkg.get("name"):
+            if eco not in STORED or not pkg.get("name"):
                 continue
             name = norm_package(eco, str(pkg["name"]))
             names.append(name)

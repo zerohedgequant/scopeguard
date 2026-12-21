@@ -126,6 +126,21 @@ curl $SG/v1/threat-matches?status=open
 curl $SG/v1/threat-watch/brief?days=7
 ```
 
+## Company check and security analyst (the whole company, not only AI agents)
+
+Six checks on ordinary systems and people, in one list of findings that says what is wrong, why it matters and how to fix it:
+
+| Area | You give | It finds |
+|---|---|---|
+| Staff accounts | Microsoft 365 or Google user export | admins with only a password, unused accounts, people who left |
+| Email and website | your domain names | fake email in your name (SPF, DMARC), certificate problems; re-checked daily |
+| Software you build | lock file or SBOM | known flaws and malware, the release that fixes them, whether attackers use them now |
+| Basic safeguards | ten answers | missing backups, updates, endpoint protection, payment checks |
+| Sign-in attacks | sign-in log | password guessing and spraying, MFA fatigue, attackers who got in |
+| Website attacks | access log | leaked files, web shells, exploit attempts, password guessing |
+
+The **analyst** connects the findings and proposes a plan. By default it uses fixed rules and nothing leaves the server. With `analyst_mode: model` a Claude model investigates with read-only lookups. A person approves every step. See [docs/COMPANY_CHECK.md](docs/COMPANY_CHECK.md), including what it does not cover.
+
 ## Run the demo (2 minutes)
 
 ```bash
