@@ -27,7 +27,7 @@ fetch only what changed.
 | Limits damage | ScopeGuard can't stop the break-in, but limits what the attacker gets through your agents. |
 | Early warning | ScopeGuard tells you it touches something you run. You still have to patch. |
 | Not covered | ScopeGuard does nothing about it. The entry says what does. |
-| Cause not public | The report doesn't say how it was done, so no claim is made. |
+| No claim | The headline doesn't say how it was done. Read the report. |
 
 Most of the world's attacks land in "early warning" or "not covered": ransomware, phishing and firewall flaws don't go
 through an AI agent gateway. Say so to customers. The honest rows make the others believable.
@@ -126,6 +126,6 @@ The dashboard and the brief say so when a feed stops loading, so a broken feed d
 - **Only what has been reported.** A brand-new malicious package gets through until someone reports it.
 - **30 days of package reports by default.** Import the full export for older ones.
 - **CISA's list has no version numbers.** Threat Watch says "check yours" instead of guessing.
-- **Headlines are sorted by keywords,** and are marked "sorted by headline". They can be wrong.
+- **Headlines are sorted by keywords,** and are marked "sorted by headline". They can be wrong, and a headline with no attack word in it is left out.
 - **Hidden commands.** A command that is encoded or built from variables is not decoded.
 - **npm and PyPI only.**

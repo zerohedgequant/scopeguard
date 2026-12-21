@@ -50,7 +50,7 @@ async function load(){
  const al=await api('/v1/alerts');document.getElementById('alerts').innerHTML=al.length?`<table><tr><th>Severity</th><th>Detector</th><th>Explanation</th><th>Status</th></tr>${al.map(a=>`<tr><td><span class="pill ${a.severity==='critical'||a.severity==='high'?'deny':'flag'}">${esc(a.severity)}</span></td><td><code>${esc(a.detector)}</code></td><td>${esc(a.explanation)}</td><td>${esc(a.status)}</td></tr>`).join('')}</table>`:'None.';
  threats().catch(e=>{document.getElementById('threats').textContent='Could not load ('+e.message+').'});
 }
-const VERDICT={blocks:'Blocks it',limits:'Limits damage',watches:'Early warning',outside:'Not covered',unknown:'Cause not public'};
+const VERDICT={blocks:'Blocks it',limits:'Limits damage',watches:'Early warning',outside:'Not covered',unknown:'No claim'};
 const link=t=>/^https?:\/\//.test(t.url||'')?`<a href="${esc(t.url)}" target="_blank" rel="noopener noreferrer">${esc(t.title||t.key)}</a>`:esc(t.title||t.key);
 const vp=v=>`<span class="pill ${esc(v)}">${esc(VERDICT[v]||v)}</span>`;
 async function threats(){

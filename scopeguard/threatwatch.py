@@ -723,8 +723,8 @@ def brief(db: Session, tenant: Tenant, days: int = 7) -> str:
         lines += ["", f"**Incomplete:** these feeds did not load: {', '.join(map(esc, failing)) or 'all of them'}."]
     lines += ["", "## Reported worldwide", "",
               f"{o['threats']} reports. ScopeGuard blocks {v['blocks']}, limits the damage of {v['limits']}, gives "
-              f"early warning on {v['watches']}, and does not cover {v['outside']}. For {v['unknown']} the cause is "
-              "not public.", "", "| Date | Attack | ScopeGuard | What to do |", "|---|---|---|---|"]
+              f"early warning on {v['watches']}, and does not cover {v['outside']}. For {v['unknown']} the method "
+              "is not stated, so no claim is made.", "", "| Date | Attack | ScopeGuard | What to do |", "|---|---|---|---|"]
     rows = list_threats(db, days, limit=100_000)
     order = {"curated": 0, "kev": 1, "osv": 2, "news": 3}
     for t in sorted(rows, key=lambda r: order[r["source"]])[:25]:

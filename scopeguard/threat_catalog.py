@@ -6,7 +6,7 @@ Every technique gets one honest verdict:
   limits   ScopeGuard cannot stop the break-in, but limits what the attacker gets through your agents
   watches  ScopeGuard can only tell you early that it touches something you run; you still have to patch
   outside  ScopeGuard does nothing about it; `todo` says what does
-  unknown  the public report does not say how it was done, so any claim would be a guess
+  unknown  what we have does not say how it was done, so any claim would be a guess
 
 Product pages tend to claim everything. A compliance officer who catches one false claim stops
 believing the true ones, so `outside` is a normal answer here.
@@ -62,7 +62,7 @@ TECHNIQUES: dict[str, Technique] = {
         "Bind payment keys to your own servers, set loss limits and check the beneficiary before each payout. Calls "
         "that skip your agents never pass ScopeGuard.", ("payment-fraud",)),
     "exploited_vulnerability": Technique(
-        "Software flaw used in attacks", "watches",
+        "Software flaw", "watches",
         "You are alerted the day a flaw in something you listed is confirmed as exploited, with the fix deadline. For "
         "an MCP server you run, a virtual patch is prepared as well.",
         "Install the vendor's fix. ScopeGuard does not patch servers, firewalls or VPNs.", ("patch-watch",)),
@@ -81,8 +81,8 @@ TECHNIQUES: dict[str, Technique] = {
         "Use endpoint protection and application control."),
     "ddos": Technique("Denial of service", "outside", "None.", "Use your network or cloud provider's protection."),
     "undisclosed": Technique(
-        "Cause not public", "unknown", "The report does not say how the attackers got in, so no claim is made.",
-        "Watch for the root-cause report."),
+        "Method not stated", "unknown", "The headline does not say how it was done, so ScopeGuard makes no claim.",
+        "Read the report, and check whether you use the company or product named."),
 }
 
 
@@ -103,9 +103,11 @@ _HEADLINES = [(k, re.compile(p, re.I)) for k, p in (
     ("prompt_injection", r"prompt[- ]injection|agentjack|jailbreak"),
     ("tool_poisoning", r"tool[- ]poison|rug[- ]pull"),
     ("malicious_package", r"(?:malicious|trojani[sz]ed|poisoned|backdoored|rogue|fake|compromised)\b.{0,40}\b(?:"
-                          r"packages?|npm|pypi|mcp servers?|extensions?|skills?|crates?|gems?)\b|\b(?:npm|pypi)\b.{0,40}\b(?:"
+                          r"packages?|npm|pypi|mcp servers?)\b|\b(?:npm|pypi)\b.{0,40}\b(?:"
                           r"malware|worm|stealer|compromis\w+)|typosquat"),
     ("agent_config_poisoning", r"agent (?:config\w*|settings|rules)\b"),
+    ("ai_driven_intrusion", r"\bartex\b|\bai[- ](?:powered|driven|assisted|run)\b.{0,30}\b(?:attack|hack|breach|intrusion)"
+                            r"|\bai agents?\b.{0,30}\b(?:hack|breach|attack|break into)"),
     ("ransomware", r"ransomware|\bakira\b|\blockbit\b|\bqilin\b"),
     ("phishing", r"phish|vish(?:ing|ed)|smish|social engineering|help ?desk"),
     ("ddos", r"\bd?dos attack|\bddos\b|denial[- ]of[- ]service"),
@@ -113,7 +115,8 @@ _HEADLINES = [(k, re.compile(p, re.I)) for k, p in (
                                 r"auth(?:entication)?[- ]bypass|\bflaws?\b"),
     ("ci_cd_compromise", r"github actions?|ci/cd|(?:github|access|oauth) tokens?"),
     ("endpoint_malware", r"malware|\btrojan|infostealer|stealer|backdoor|spyware|\brat\b|botnet|wiper|rootkit|loader"),
-    ("undisclosed", r"breach|leak|stolen|hack(?:ed|ers?)|cyber ?attack|cyber incident|intrusion|data theft"),
+    ("undisclosed", r"breach|leak|stolen|hack(?:ed|ers?)|attack(?:s|ers?)?\b|cyber incident|intrusion|"
+                   r"data theft|hijack|malicious"),
 )]
 
 

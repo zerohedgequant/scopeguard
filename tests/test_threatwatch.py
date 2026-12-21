@@ -114,14 +114,23 @@ def test_first_technique_decides_so_we_do_not_overclaim():
     ("Orlen hit by ransomware", "ransomware"),
     ("Nestlé data breach exposed information of 1 million accounts", "undisclosed"),
     ("New prompt injection attack hits coding agents", "prompt_injection"),
+    # Real headlines from the live feeds, 21 December 2026
+    ("AI-powered ARTEX attacks target US chipmakers, federal agencies", "ai_driven_intrusion"),
+    ("Attackers Run Malicious Code in Gemini CLI and Other Builds via Unmerged Pull Requests", "undisclosed"),
+    ("Five Fake Meta Muse Apps on Apple's App Store Hijack Facebook Accounts Despite 2FA", "undisclosed"),
+    # A malicious skill is not a package: claiming the package block covers it would be false.
+    ("Nearly 5,000 Fake AI Agent Skills Flood skills.sh Rankings to Spread a Windows Infostealer", "endpoint_malware"),
     ("ShinyHunters used vishing to reach Abbott", "phishing"),
 ])
 def test_headlines(title, kind):
     assert sort_headline(title) == [kind]
 
 
-def test_headline_that_is_no_attack_is_skipped():
-    assert sort_headline("Five questions to ask your next CISO") == []
+@pytest.mark.parametrize("title", [
+    "Five questions to ask your next CISO", "Your Post-Quantum Migration Needs Five Deadlines",
+    "Google Agrees to Record $1 Billion FTC Settlement Over Gemini's Child Privacy Violations"])
+def test_headline_that_is_no_attack_is_skipped(title):
+    assert sort_headline(title) == []
 
 
 # ---------------------------------------------------------------- feeds
