@@ -134,8 +134,17 @@ def matches(m: dict, server: dict | None, tool: str | None, args: dict | None, u
 
 
 def server_of(db: Session, agent: Agent) -> dict | None:
-    """The MCP server this agent last connected to, from the initialize handshake inventory."""
-    a = db.execute(select(Asset).where(Asset.tenant_id == agent.tenant_id, Asset.agent_id == agent.id,
+    """The MCP server this agent connects to, from the initialize handshake inventory.
+
+    The inventory keeps one row per server version, under the first agent that saw it. Agents that
+    share an upstream URL talk to the same server, so the latest row of any of them is the answer;
+    looking only at this agent's own rows would leave every agent but the first unshielded.
+    """
+    ids = [agent.id]
+    if agent.upstream_url:
+        ids = db.execute(select(Agent.id).where(Agent.tenant_id == agent.tenant_id,
+                                                Agent.upstream_url == agent.upstream_url)).scalars().all()
+    a = db.execute(select(Asset).where(Asset.tenant_id == agent.tenant_id, Asset.agent_id.in_(ids),
                                        Asset.kind == "mcp_server").order_by(Asset.last_seen.desc()).limit(1)
                    ).scalar_one_or_none()
     return {"name": a.name, "version": a.version} if a else None

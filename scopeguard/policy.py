@@ -43,6 +43,12 @@ SEVERITY = {
     "tool_poisoning": "high",
     "secret_exposed": "high",
     "attack_burst": "critical",
+    # Threat Watch (threatwatch.py, command_guard.py)
+    "threat_match": "high",
+    "malicious_package": "critical",
+    "unpinned_risky_package": "high",
+    "unapproved_git_remote": "critical",
+    "autorun_write": "high",
 }
 APPROVABLE = {"wall_crossing", "action_approval"}
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}

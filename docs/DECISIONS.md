@@ -116,6 +116,24 @@ The fake Postmark server's BCC is the cleanest exfiltration there is: the visibl
 ## 38. Bursts count probing rules only
 AWS's honeypot saw an attacking agent run 94 actions in under 13 minutes. Raw call rate can't tell that from a busy honest agent, but the number of probing denials can: out of scope, traversal, ceiling, destination, wall, withheld response. Reasons that repeat harmlessly (no Task Contract, a forgotten cron job, a bulk job over budget) aren't counted, so a monitor-mode pilot without contracts doesn't page anyone every five minutes. One alert per agent per window. Auto-quarantine is opt-in, because quarantining a production agent on a heuristic is a decision the customer should take.
 
+## 39. Download the feeds whole, never ask about one package
+OSV has an API that answers "is package X bad?". Using it would tell an outside service what each customer runs. So Threat Watch downloads the public lists and compares them locally. The volume is small: about 3,600 changed npm and PyPI records in the 30 days to 21 December 2026.
+
+## 40. The first technique decides the verdict, and "not covered" is an answer
+An attack often combines several techniques. Showing the best verdict among them would overclaim: ransomware that began with a phishing mail is not "limited" because we handle one side step. The main technique decides. Curated incidents may override it, but only with a written explanation (a test enforces this).
+
+## 41. A match says how sure it is
+CISA's list names products, not versions. "You are affected" would be a guess, so the wording is "you run this product, check your version". Only a package whose running version is in the affected range counts as version-checked, and only that can trigger a response. A server is linked to a package by the customer (`server_name`), never by similar names, because quarantining agents over a name collision would be our own outage.
+
+## 42. Automatic response is limited by default
+The default prepares a shield in shadow mode and blocks nothing. `contain` is a choice the customer makes. The shield names the exact running version, so upgrading ends its effect.
+
+## 43. Parse commands, do not search text for them
+"npm install evil" inside an email is not an install. The command guard reads only arguments that carry commands, splits them with a shell lexer so quotes are respected, and knows each package manager's syntax. An unknown option's value is looked up as a package name too, which is harmless unless it is malware. An install with no version is denied when any release is reported malware: most reports list the releases seen, not "all", so a softer rule would have let wholly malicious packages through (found by testing on the live feed).
+
+## 44. Packs only tighten, and remember what was there
+Switching a pack off must not leave a customer looser or stricter than before, so the earlier value of each setting is kept until the last pack that needs it is off. A setting a person changed in between is left alone.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.

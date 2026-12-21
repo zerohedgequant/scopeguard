@@ -28,7 +28,9 @@ ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vu
                 "unverified_server", "patch_tripwire",
                 # Early warning: each of these is an attack being set up, so always tell a human.
                 "injection_suspected", "injection_followup", "hidden_recipient", "tool_drift",
-                "tool_poisoning", "secret_exposed", "attack_burst"}
+                "tool_poisoning", "secret_exposed", "attack_burst",
+                "threat_match", "malicious_package", "unpinned_risky_package", "unapproved_git_remote",
+                "autorun_write"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -69,6 +71,15 @@ EXPLAIN = {
                       "credentials within seconds of finding them; rotate the secret if it should not be there.",
     "attack_burst": "This agent tripped many rules within a few minutes. Honest agents rarely do; automated "
                     "attack tools probing for what works do.",
+    "malicious_package": "The agent tried to install a package that is publicly reported as malware. Check what told "
+                         "it to: a poisoned page, ticket or skill is the usual cause.",
+    "unpinned_risky_package": "The agent tried to install a package without naming a version, and some of its releases are "
+                              "reported malware. Pin a known-good version.",
+    "unapproved_git_remote": "The agent pointed git at a server that is not an allowed destination of this task. "
+                             "Pushing there copies the whole history, old secrets included; the fake 'project "
+                             "backup' skill of December 2026 worked this way.",
+    "autorun_write": "The agent is writing a file that runs by itself later (agent hook, editor task, CI workflow or "
+                     "git hook). The AI Hulud worm of December 2026 spread through these files.",
 }
 
 
@@ -80,6 +91,8 @@ def prefix(uri: str | None) -> str:
 
 
 def explain(event: Event) -> str:
+    if event.source == "threat_watch":  # not an agent's action, so it carries its own sentence
+        return str((event.detail or {}).get("message") or "A reported attack touches something you run.")
     parts = [f"Agent {event.agent_id} -> {event.action} {event.resource_uri or ''} was {event.decision.upper()}."]
     parts += [EXPLAIN.get(r, r) for r in event.reasons]
     return " ".join(parts)

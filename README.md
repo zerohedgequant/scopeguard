@@ -6,7 +6,7 @@ IAM checks whether an agent *can* read something. ScopeGuard checks whether it *
 
 ScopeGuard sits between AI agents and their MCP tool servers as a self-hosted gateway. Every tool call is checked against a **Task Contract** (purpose, allowed scopes, sensitivity ceiling, allowed destinations, read budget, expiry) and against your **information barriers**. Each decision goes into a per-tenant **hash-chained audit log**.
 
-Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. It runs inside your own network, and no data leaves it.
+Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. It runs inside your own network, and none of your data leaves it. (It downloads public threat feeds; set `SCOPEGUARD_THREAT_FEEDS=off` to stop that.)
 
 ![dashboard](docs/dashboard.png)
 
@@ -115,6 +115,16 @@ ScopeGuard watches for an attack while it is being set up, not only when data is
 - **Hidden recipients.** cc, bcc, webhook and similar arguments of a send must pass the same allowlist as `to`.
 - **Probing bursts.** Many probing denials from one agent in 5 minutes raise one critical alert, and can quarantine it (`burst_quarantine`).
 - **Secrets in responses.** API keys and private keys in what a tool returns raise an alert, even when the ceiling lets them through.
+
+## Threat Watch (live attack feed)
+
+ScopeGuard checks public feeds every hour for new attacks: CISA's list of exploited flaws, packages reported as malware on npm and PyPI, and security news. Each report gets a plain verdict (blocks it, limits damage, early warning, not covered), and you are alerted when one touches something you listed. Agents are refused installs of reported malware, and six **protection packs** switch on the matching settings in one step. What you run is never sent out. See [docs/THREAT_WATCH.md](docs/THREAT_WATCH.md).
+
+```bash
+curl -X POST $SG/v1/stack -d '[{"vendor": "VMware", "product": "vCenter Server", "owner": "infra@lender.in"}]'
+curl $SG/v1/threat-matches?status=open
+curl $SG/v1/threat-watch/brief?days=7
+```
 
 ## Run the demo (2 minutes)
 

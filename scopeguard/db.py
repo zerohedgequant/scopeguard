@@ -72,6 +72,15 @@ class Tenant(Base):
     burst_threshold: Mapped[int] = mapped_column(Integer, default=10)
     # Quarantine the agent automatically when a burst trips.
     burst_quarantine: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Threat Watch (threatwatch.py). What to do when a reported attack hits an MCP server this tenant
+    # runs: alert | shield (default: also prepare a virtual patch in shadow, which blocks nothing) |
+    # contain (switch the shield on; quarantine the agents if the package is malware).
+    threat_response: Mapped[str] = mapped_column(String, default="shield")
+    # An agent writing a file that runs by itself later (agent hooks, CI workflow, git hook):
+    # off | alert (default) | approve (a named human approves that exact write).
+    autorun_guard: Mapped[str] = mapped_column(String, default="alert")
+    # Protection packs switched on (packs.py): {pack id: {"by", "at"}}, plus the settings from before.
+    packs: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -402,6 +411,93 @@ class ToolBaseline(Base):
     approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     last_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Threat(Base):
+    """One reported attack or vulnerability from a public source. Shared by all tenants: it holds
+    nothing about any customer. What it means for a customer is a ThreatMatch."""
+
+    __tablename__ = "threats"
+    key: Mapped[str] = mapped_column(String, primary_key=True)  # CVE-..., MAL-..., GHSA-..., news-..., sg-...
+    source: Mapped[str] = mapped_column(String, index=True)  # kev | osv | news | curated
+    publisher: Mapped[str] = mapped_column(String, default="")
+    title: Mapped[str] = mapped_column(String)
+    summary: Mapped[str] = mapped_column(Text, default="")
+    url: Mapped[str] = mapped_column(String, default="")
+    published_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    first_seen: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    severity: Mapped[str] = mapped_column(String, default="high")
+    techniques: Mapped[list] = mapped_column(JSON, default=list)  # ids in threat_catalog.TECHNIQUES
+    verdict: Mapped[str | None] = mapped_column(String, nullable=True)  # set by hand for curated entries only
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)  # likewise
+    cves: Mapped[list] = mapped_column(JSON, default=list)
+    products: Mapped[list] = mapped_column(JSON, default=list)  # [{"vendor", "product"}]
+    ransomware: Mapped[bool] = mapped_column(Boolean, default=False)
+    due_date: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Shown in the world feed. Ordinary package advisories are stored for matching but not listed.
+    listed: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class ThreatPackage(Base):
+    """A package named by an OSV record: malware (MAL-...) or a vulnerable release (GHSA-...)."""
+
+    __tablename__ = "threat_packages"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    threat_key: Mapped[str] = mapped_column(String, index=True)
+    ecosystem: Mapped[str] = mapped_column(String)  # npm | PyPI
+    name: Mapped[str] = mapped_column(String, index=True)  # normalised, see command_guard.norm_package
+    malicious: Mapped[bool] = mapped_column(Boolean, default=False)
+    ranges: Mapped[list] = mapped_column(JSON, default=list)
+    versions: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class StackItem(Base):
+    """Something the customer runs, so new attacks can be checked against it. Never sent anywhere:
+    feeds are downloaded whole and compared here."""
+
+    __tablename__ = "stack_items"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("stk"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    vendor: Mapped[str] = mapped_column(String, default="")
+    product: Mapped[str] = mapped_column(String, default="")
+    ecosystem: Mapped[str] = mapped_column(String, default="")  # npm | PyPI, for packages
+    package: Mapped[str] = mapped_column(String, default="")
+    version: Mapped[str] = mapped_column(String, default="")
+    server_name: Mapped[str] = mapped_column(String, default="")  # serverInfo.name, if it is an MCP server
+    owner: Mapped[str] = mapped_column(String, default="")  # who patches it; named in the alert
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ThreatMatch(Base):
+    """A reported threat that touches something this tenant runs."""
+
+    __tablename__ = "threat_matches"
+    __table_args__ = (UniqueConstraint("tenant_id", "threat_key", "subject"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("thm"))
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), index=True)
+    threat_key: Mapped[str] = mapped_column(String, index=True)
+    stack_id: Mapped[str] = mapped_column(String, index=True)
+    subject: Mapped[str] = mapped_column(String)  # what it hit, e.g. "zotero-mcp-server 0.18.1"
+    confidence: Mapped[str] = mapped_column(String)  # confirmed (version checked) | product | possible
+    severity: Mapped[str] = mapped_column(String, default="high")
+    status: Mapped[str] = mapped_column(String, default="open")  # open | resolved | not_affected | withdrawn
+    response: Mapped[dict] = mapped_column(JSON, default=dict)  # what ScopeGuard did
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    decided_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FeedState(Base):
+    """Health of each public feed, so a silent feed is visible instead of looking like a quiet day."""
+
+    __tablename__ = "feed_states"
+    name: Mapped[str] = mapped_column(String, primary_key=True)
+    last_try: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_ok: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cursor: Mapped[str | None] = mapped_column(String, nullable=True)
+    etag: Mapped[str | None] = mapped_column(String, nullable=True)
+    items: Mapped[int] = mapped_column(Integer, default=0)
 
 
 def make_engine(url: str | None = None):

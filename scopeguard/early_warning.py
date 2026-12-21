@@ -330,7 +330,7 @@ LIVE_SOURCES = ("mcp_gateway", "sdk")
 # someone every five minutes in a monitor-mode pilot.
 PROBE_REASONS = {"out_of_scope", "suspicious_uri", "sensitivity_exceeded", "external_destination",
                  "hidden_recipient", "wall_crossing", "crossing_denied", "mnpi_egress", "virtual_patch",
-                 "response_withheld", "injection_followup"}
+                 "response_withheld", "injection_followup", "malicious_package", "unapproved_git_remote"}
 BURST_SCAN_LIMIT = 2000
 
 

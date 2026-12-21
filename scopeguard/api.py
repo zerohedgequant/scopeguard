@@ -45,6 +45,9 @@ PERMISSIONS = [
     ("POST", "/v1/patches", {"admin", "compliance"}),
     ("POST", "/v1/tool-baselines/", {"admin", "compliance"}),
     ("POST", "/v1/tasks/{task_id}/clear-injection", {"admin", "compliance"}),
+    ("POST", "/v1/threat-watch/sync", {"admin", "compliance", "analyst"}),
+    ("PATCH", "/v1/threat-matches/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/stack", {"admin", "compliance", "analyst"}),
 ]
 
 
@@ -139,6 +142,8 @@ class TenantPatch(BaseModel):
     block_tool_drift: bool | None = None
     burst_threshold: int | None = None
     burst_quarantine: bool | None = None
+    threat_response: str | None = None
+    autorun_guard: str | None = None
     changed_by: str = "admin"
 
     @field_validator("injection_guard")
@@ -147,6 +152,22 @@ class TenantPatch(BaseModel):
         from .early_warning import GUARD_LEVELS
         if v is not None and v not in GUARD_LEVELS:
             raise ValueError(f"injection_guard must be one of {GUARD_LEVELS}")
+        return v
+
+    @field_validator("threat_response")
+    @classmethod
+    def _response(cls, v):
+        from .threatwatch import RESPONSES
+        if v is not None and v not in RESPONSES:
+            raise ValueError(f"threat_response must be one of {RESPONSES}")
+        return v
+
+    @field_validator("autorun_guard")
+    @classmethod
+    def _autorun(cls, v):
+        from .command_guard import GUARD_LEVELS
+        if v is not None and v not in GUARD_LEVELS:
+            raise ValueError(f"autorun_guard must be one of {GUARD_LEVELS}")
         return v
 
     @field_validator("burst_threshold")
@@ -179,7 +200,8 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
             "block_unverified_servers": bool(t.block_unverified_servers),
             "injection_guard": t.injection_guard or "block", "block_tool_drift": bool(t.block_tool_drift),
             "burst_threshold": t.burst_threshold if t.burst_threshold is not None else 10,
-            "burst_quarantine": bool(t.burst_quarantine)}
+            "burst_quarantine": bool(t.burst_quarantine), "threat_response": t.threat_response or "shield",
+            "autorun_guard": t.autorun_guard or "alert"}
 
 
 @router.patch("/tenant")
@@ -711,6 +733,144 @@ def clear_injection(task_id: str, body: Actor, t: Tenant = Depends(admin_tenant)
     eng.record_admin(db, t, body.by, "task/clear-injection", {"source": was, "reason": body.reason},
                      task_id=task.id, agent_id=task.agent_id)
     return task_out(task)
+
+
+# ---------------------------------------------------------------- threat watch
+@router.get("/threat-watch")
+def threat_watch(days: int = Query(30, ge=1, le=365), t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    """The world picture for this tenant: counts by verdict, feed health, open matches, packs."""
+    from . import threatwatch as tw
+    return tw.overview(db, t, days)
+
+
+@router.get("/threat-watch/brief")
+def threat_brief(days: int = Query(7, ge=1, le=90), t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return PlainTextResponse(tw.brief(db, t, days), media_type="text/markdown")
+
+
+@router.post("/threat-watch/sync")
+def threat_sync(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Check the feeds now instead of waiting for the hourly run. At most once every 5 minutes."""
+    from . import threatwatch as tw
+    return tw.sync(db)
+
+
+@router.get("/threats")
+def list_threats(days: int = Query(30, ge=1, le=365), verdict: str | None = None, source: str | None = None,
+                 limit: int = Query(100, ge=1, le=1000), t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return tw.list_threats(db, days, verdict, source, limit)
+
+
+class StackIn(BaseModel):
+    vendor: str = Field("", max_length=100)
+    product: str = Field("", max_length=200)
+    ecosystem: str = Field("", pattern="^(npm|PyPI|)$")
+    package: str = Field("", max_length=214)
+    version: str = Field("", max_length=100)
+    server_name: str = Field("", max_length=200)
+    owner: str = Field("", max_length=200)
+
+    @model_validator(mode="after")
+    def _one_kind(self):
+        from .threatwatch import product_error
+        if bool(self.product) == bool(self.package):
+            raise ValueError("give either a product (with its vendor) or a package (with its ecosystem)")
+        if self.package and not self.ecosystem:
+            raise ValueError("a package needs ecosystem npm or PyPI")
+        if self.product and product_error(self.product, self.vendor):
+            raise ValueError(product_error(self.product, self.vendor))
+        return self
+
+
+def stack_out(i) -> dict:
+    return {"id": i.id, "vendor": i.vendor, "product": i.product, "ecosystem": i.ecosystem, "package": i.package,
+            "version": i.version, "server_name": i.server_name, "owner": i.owner}
+
+
+@router.post("/stack")
+def add_stack(body: list[StackIn], t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """List what you run. Stays in this database; the feeds are compared here."""
+    from . import threatwatch as tw
+    from .db import StackItem
+    rows = [StackItem(tenant_id=t.id, **x.model_dump()) for x in body]
+    db.add_all(rows)
+    db.commit()
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "stack/add", {"items": [stack_out(r) for r in rows]})
+    new = tw.match_tenant(db, t)
+    # A misspelt product would sit here silently and never match, so say when no report has named it.
+    unseen = [f"{r.vendor} {r.product}".strip() for r in rows if r.product and not tw.seen_in_catalog(db, r)]
+    return {"items": [stack_out(r) for r in rows], "new_matches": len(new), "not_seen_in_catalog": unseen}
+
+
+@router.get("/stack")
+def list_stack(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from .db import StackItem
+    return [stack_out(i) for i in db.execute(select(StackItem).where(StackItem.tenant_id == t.id)
+                                             .order_by(StackItem.created_at)).scalars()]
+
+
+@router.delete("/stack/{item_id}")
+def delete_stack(item_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from sqlalchemy import delete
+
+    from .db import StackItem, ThreatMatch
+    i = owned(db, StackItem, item_id, t)
+    out = stack_out(i)
+    # Its matches go too, so adding the item back checks it afresh. The alerts stay in the audit log.
+    db.execute(delete(ThreatMatch).where(ThreatMatch.tenant_id == t.id, ThreatMatch.stack_id == i.id))
+    db.delete(i)
+    db.commit()
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "stack/remove", {"item": out})
+    return {"removed": out}
+
+
+@router.get("/threat-matches")
+def list_threat_matches(status: str | None = None, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return tw.list_matches(db, t, status)
+
+
+class MatchPatch(BaseModel):
+    status: str = Field(pattern="^(open|resolved|not_affected)$")
+    by: str = Field(min_length=1)
+    reason: str = Field(min_length=3)
+
+
+@router.patch("/threat-matches/{match_id}")
+def patch_threat_match(match_id: str, body: MatchPatch, t: Tenant = Depends(admin_tenant),
+                       db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    from .db import Threat, ThreatMatch
+    m = owned(db, ThreatMatch, match_id, t)
+    m.status, m.decided_by, m.reason = body.status, body.by, body.reason
+    db.commit()
+    eng.record_admin(db, t, body.by, "threat-match/" + body.status,
+                     {"match": m.id, "threat": m.threat_key, "subject": m.subject, "reason": body.reason})
+    return tw.match_out(m, db.get(Threat, m.threat_key))
+
+
+@router.get("/packs")
+def list_packs(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Protection packs, what each would change, and what is still missing for it to work."""
+    from . import packs
+    return packs.pack_list(db, t)
+
+
+class PackIn(BaseModel):
+    by: str = Field(min_length=1)
+
+
+@router.post("/packs/{pack_id}/{what}")
+def switch_pack(pack_id: str, what: str, body: PackIn, t: Tenant = Depends(admin_tenant),
+                db: Session = Depends(get_db)):
+    from . import packs
+    if pack_id not in packs.PACKS or what not in ("enable", "disable"):
+        raise HTTPException(404, "No such pack")
+    return (packs.enable if what == "enable" else packs.disable)(db, db.get(Tenant, t.id), pack_id, body.by)
 
 
 # ---------------------------------------------------------------- virtual patches

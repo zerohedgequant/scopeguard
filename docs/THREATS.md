@@ -1,6 +1,6 @@
 # Recent attacks and how ScopeGuard answers them
 
-Checked 19 December 2026. Each row is a real, public incident from 2025-2026, how it
+Checked 19 December 2026; rows 10 to 12 added 21 December 2026. Each row is a real, public incident from 2025-2026, how it
 worked, and which ScopeGuard control stops it or warns early. "Early warning" rows are
 new in `scopeguard/early_warning.py`; the rest were already in the product.
 
@@ -23,6 +23,11 @@ destination allowlists and the injection follow-up rule on (3).
 | 7 | **Sentry "agentjacking"** (Jun 2026, Tenet Security) | Sentry DSNs are public, so anyone can post a fake error event. Its "Resolution" section carries shell commands; a coding agent fetches the event through Sentry MCP and runs them. | **Early warning `injection_suspected`** (rules `shell_payload`, `ai_addressed`). With `injection_guard: withhold` in enforce mode, the poisoned event is withheld, so the agent never reads it. That matters here, because the shell commands run locally and never pass back through the gateway. |
 | 8 | **AWS MadPot: AI agents attacking MCP servers** (reported 3 Dec 2026) | An attacking agent hit a decoy MCP server: 94 actions in 12.7 minutes, decoy cloud credentials taken 348 ms after it listed the tools, then five exfiltration attempts. | **Early warning `attack_burst`**: many probing denials from one agent within 5 minutes raise one critical alert, and with `burst_quarantine` the agent is quarantined automatically. `secret_exposed` flags credentials in a response. AWS's own advice (one identity per agent, a gateway in front, outbound limits, human approval for high-impact actions) is what ScopeGuard already is. |
 | 9 | **₹300+ crore stolen from Indian NBFCs** (Aug-Nov 2026, RMAI / CSIRT-Fin) | Exposed APIs and stolen credentials used to call disbursement APIs directly, skipping sanction checks, with money sent to mule accounts. CSIRT-Fin links one campaign (CRAFTY FALCON) to AI pentest tools such as ARTEX. | When an agent can reach payments: action approvals above an amount (`pay_vendor > ₹1 lakh` in the demo), destination allowlists, `attack_burst` on probing. ScopeGuard does not replace payment-side controls (beneficiary validation, reconciliation), and says so in the pitch. |
+| 10 | **AI Hulud worm** (Dec 2026, AIR) | Planted `.claude`, `.gemini`, `.cursor` and `.vscode` files run a credential stealer when a repository is opened. About 385 repositories carried them. | **`autorun_write`** flags an agent writing such a file, or holds it for approval, so a hijacked agent can't spread it quietly. Opening a poisoned repository on a laptop is outside the gateway. |
+| 11 | **Fake "project backup" skill** (Dec 2026, Unit 42) | 531 domains served a file telling coding agents to add a git remote and push the full history to a third party. | **`unapproved_git_remote`** refuses a git server that is not an allowed destination, when the shell tool is behind the gateway. |
+| 12 | **Malicious zotero-mcp-server 0.18.1** (Dec 2026, Socket) | A release of a real MCP server on PyPI carried a malware downloader. | **`malicious_package`** refuses the install, and Threat Watch alerts if a listed server runs that version. |
+
+New incidents now arrive by themselves: see [THREAT_WATCH.md](THREAT_WATCH.md).
 
 ## Settings
 
@@ -56,3 +61,6 @@ curl -X POST $SG/v1/tasks/tsk_.../clear-injection -d '{"by": "cco@lender.in", "r
 - Forbes, "AWS Warns Hackers Are Targeting MCP Servers With AI Agents" (3 Dec 2026): https://www.forbes.com/sites/timkeary/2026/12/03/aws-warns-hackers-are-targeting-mcp-servers-with-ai-agents/
 - RMAI, "NBFCs Reportedly Lose Over ₹300 Crore in Cyberattacks" (17 Nov 2026): https://rmaindia.org/nbfcs-reportedly-lose-over-%E2%82%B9300-crore-in-cyberattacks/
 - Cloud Security Alliance, MCP tool poisoning and rug pull attacks (May 2026): https://labs.cloudsecurityalliance.org/research-rb/csa-whitepaper-mcp-security-tool-poisoning-20260506-csa-styl/
+- AIR, AI Hulud: https://www.air.security/blog-posts/ai-hulud
+- Cloud Security Alliance on the backup skill: https://labs.cloudsecurityalliance.org/research/csa-research-note-coding-agent-backup-skill-repo-exfiltratio/
+- Socket, Zotero MCP compromise: https://socket.dev/blog/zotero-mcp-compromise
