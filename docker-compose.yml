@@ -9,6 +9,10 @@ services:
       # Hosts the gateway may forward to (your internal MCP tool servers). Comma-separated.
       SCOPEGUARD_UPSTREAM_ALLOWLIST: "localhost,127.0.0.1,loans-mcp.internal"
       SCOPEGUARD_SWEEP_SECONDS: "60"
+      # Public attack feeds, checked every hour. Set to "off" for no outbound downloads.
+      SCOPEGUARD_THREAT_FEEDS: "kev,osv,news"
+      # Daily domain checks and the flaw database (docs/COMPANY_CHECK.md); 0 switches them off
+      SCOPEGUARD_COMPANY_MINUTES: "60"
     restart: unless-stopped
 volumes:
   sgdata: {}

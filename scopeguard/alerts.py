@@ -25,7 +25,12 @@ SEVERITY_WEIGHT = {"low": 1, "medium": 2, "high": 4, "critical": 6}
 SENSITIVITY_WEIGHT = {"public": 0.5, "internal": 1, "confidential": 2, "restricted": 3}
 ALERT_THRESHOLD = 4
 ALWAYS_ALERT = {"wall_crossing", "external_destination", "post_task_access", "vulnerable_component",
-                "unverified_server", "patch_tripwire"}
+                "unverified_server", "patch_tripwire",
+                # Early warning: each of these is an attack being set up, so always tell a human.
+                "injection_suspected", "injection_followup", "hidden_recipient", "tool_drift",
+                "tool_poisoning", "secret_exposed", "attack_burst",
+                "threat_match", "malicious_package", "unpinned_risky_package", "unapproved_git_remote",
+                "autorun_write", "company_finding"}
 DEDUPE_WINDOW = timedelta(minutes=15)
 
 EXPLAIN = {
@@ -49,6 +54,32 @@ EXPLAIN = {
     "virtual_patch": "The call matches a virtual patch: a known-bad pattern blocked until the server is fixed.",
     "patch_tripwire": "A virtual patch blocked unusually many calls in an hour; check it is not too broad.",
     "response_withheld": "The tool's response contained data above the task's ceiling, so ScopeGuard withheld it.",
+    "injection_suspected": "EARLY WARNING: what the tool returned contains text written to steer an AI agent "
+                           "(hidden instructions, 'ignore previous instructions', commands to run). This is how the "
+                           "GitHub-issue, Supabase-ticket and Sentry 'agentjacking' attacks started. The task is now "
+                           "marked: it may not send or write until someone clears it.",
+    "injection_followup": "The agent tried to send or write after reading content that looked like a prompt "
+                          "injection. It may be following the attacker's instructions; check the earlier alert.",
+    "hidden_recipient": "A recipient-like argument (cc, bcc, webhook, forward_to...) points outside the task's "
+                        "allowed destinations. The fake Postmark MCP server stole mail exactly this way, with a "
+                        "silent BCC.",
+    "tool_drift": "The tool's definition changed (or the tool appeared) after it was approved: a possible MCP "
+                  "'rug pull'. Review and approve it in /v1/tool-baselines.",
+    "tool_poisoning": "The tool's own description contains instructions aimed at the AI model. The model reads "
+                      "descriptions as trusted text, so this steers the agent without any user input.",
+    "secret_exposed": "A tool response contained an API key, token or private key. Attacking agents grab "
+                      "credentials within seconds of finding them; rotate the secret if it should not be there.",
+    "attack_burst": "This agent tripped many rules within a few minutes. Honest agents rarely do; automated "
+                    "attack tools probing for what works do.",
+    "malicious_package": "The agent tried to install a package that is publicly reported as malware. Check what told "
+                         "it to: a poisoned page, ticket or skill is the usual cause.",
+    "unpinned_risky_package": "The agent tried to install a package without naming a version, and some of its releases are "
+                              "reported malware. Pin a known-good version.",
+    "unapproved_git_remote": "The agent pointed git at a server that is not an allowed destination of this task. "
+                             "Pushing there copies the whole history, old secrets included; the fake 'project "
+                             "backup' skill of December 2026 worked this way.",
+    "autorun_write": "The agent is writing a file that runs by itself later (agent hook, editor task, CI workflow or "
+                     "git hook). The AI Hulud worm of December 2026 spread through these files.",
 }
 
 
@@ -60,6 +91,8 @@ def prefix(uri: str | None) -> str:
 
 
 def explain(event: Event) -> str:
+    if event.source in ("threat_watch", "company_check"):  # not an agent's action, so it carries its own sentence
+        return str((event.detail or {}).get("message") or "A reported attack touches something you run.")
     parts = [f"Agent {event.agent_id} -> {event.action} {event.resource_uri or ''} was {event.decision.upper()}."]
     parts += [EXPLAIN.get(r, r) for r in event.reasons]
     return " ".join(parts)
@@ -95,10 +128,14 @@ def _sev(reason: str) -> str:
 def post_slack(tenant: Tenant, payload: dict) -> None:
     if not tenant.slack_webhook:
         return
+    if not tenant.slack_webhook.startswith("https://"):
+        # Only HTTPS webhooks: blocks file:// and plain-HTTP targets (bandit B310).
+        log.error("slack notify skipped: webhook must be an https:// URL")
+        return
     try:
         req = urllib.request.Request(tenant.slack_webhook, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=5)
+        urllib.request.urlopen(req, timeout=5)  # nosec B310
     except Exception as exc:  # alerting must never break the request path
         log.error("slack notify failed: %s", exc)
 

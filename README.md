@@ -6,7 +6,7 @@ IAM checks whether an agent *can* read something. ScopeGuard checks whether it *
 
 ScopeGuard sits between AI agents and their MCP tool servers as a self-hosted gateway. Every tool call is checked against a **Task Contract** (purpose, allowed scopes, sensitivity ceiling, allowed destinations, read budget, expiry) and against your **information barriers**. Each decision goes into a per-tenant **hash-chained audit log**.
 
-Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. It runs inside your own network, and no data leaves it.
+Built for any company whose AI agents touch customer data. Sector packs add the identifiers, starter rules, walls and regulation mappings for lending, healthcare, insurance, e-commerce and retail, telecom, HR and payroll, and SaaS (see [docs/SECTORS.md](docs/SECTORS.md)), with DPDP and CERT-In as the base for everyone in India. Country packs cover the US, UK, EU, Singapore and the UAE (see [docs/REGIONS.md](docs/REGIONS.md)). It runs inside your own network, and none of your data leaves it. (It downloads public threat feeds; set `SCOPEGUARD_THREAT_FEEDS=off` to stop that.)
 
 ![dashboard](docs/dashboard.png)
 
@@ -29,10 +29,12 @@ Built for RBI-regulated lenders (NBFCs, HFCs, fintech lenders) and DPDP duties. 
 | **LLM proxy** | An OpenAI/Anthropic-compatible endpoint. Aadhaar, PAN, account numbers, card, phone and email become `<PAN_1>`-style placeholders before the prompt leaves, and the reply gets the real values back (streaming too). Provider keys stay on ScopeGuard. |
 | **Shadow AI scan** | An offline scan of Google Workspace / Microsoft 365 OAuth grants. It lists every AI app that can reach company data, how far it reaches, and who connected it. |
 
-| Name redaction | Personal names are tokenized in LLM prompts, using context rules (Borrower:, Smt., Dear …) plus Presidio NER when it is installed (`pip install ".[ner]"`). |
+| Sector packs | `POST /v1/sectors/{lending|health|insurance|retail|telecom|hr|saas}/apply` turns on that sector's detectors (ABHA, diagnosis codes, policy and claim numbers, CVV, GSTIN, IMEI, ICCID, UAN, salaries, API keys …), adds starter rules and walls, and `?framework=sector` builds the evidence pack for the tenant's sectors. `python -m scopeguard sectors --demo` shows what each one redacts. |
+| Name redaction | Personal names are tokenized in LLM prompts, using context rules (Borrower:, Patient:, Policyholder:, Ship to:, Smt., Dear …) plus Presidio NER when it is installed (`pip install ".[ner]"`). |
 | Role keys | `POST /v1/keys` issues admin, compliance, analyst and auditor keys. The full permission table is at the top of `api.py`, and every admin action records which key made it. |
 | Slack approvals | Wall-crossing requests post Approve and Deny buttons. `POST /slack/actions` verifies Slack's signature and rejects replays. |
-| Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
+| Country PII packs | `PATCH /v1/tenant {"pii_regions": ["in", "eu", "uk"]}` turns on national-ID detectors per market: SSN and ABA routing (US), NINO and NHS number (UK), DNI/NIE, NIR, codice fiscale, BSN (EU), NRIC (Singapore), Emirates ID (UAE). IBAN (mod 97), cards and `+country` phones are always on. Each ID is checked with its own check digit where it has one. |
+| Regulation packs | `GET /v1/reports/compliance?framework=rbi-itgov|rbi-outsourcing|dpdp|cert-in|irdai-cyber|abdm-hdmp|pci-dss|telecom-cyber|sebi-cscrf|gdpr|eu-ai-act|soc2|hipaa|mas-airm|iso42001|sector|all&format=md` maps ScopeGuard evidence to each framework's control themes and gives each one a status: evidenced, partial or gap. |
 | Identity sync | SCIM 2.0 for Okta and Entra ID at `/scim/v2`. Directory groups drive walls, and a leaver's agents are quarantined automatically. See [docs/IDENTITY.md](docs/IDENTITY.md). |
 | Kubernetes | A hardened Helm chart in `deploy/helm/scopeguard`. See [docs/DEPLOY.md](docs/DEPLOY.md). |
 | Restricted list / MNPI | `POST /v1/restricted-list` takes tickers, companies, deal codes and people. A hit in content (not just the path) puts that content behind walls. Once a task has read MNPI, it can't send outside `internal_domains` or call a `trading` tool. Deal codes in LLM prompts are blocked. |
@@ -106,6 +108,41 @@ curl         $SG/v1/patch-lag                                              # exp
 - A **tripwire** fires when a patch blocks more than `max_blocks_per_hour`. It either pages a human (`on_trip: alert`) or steps the patch back to shadow (`rollback`).
 - With `use_model: true` and `SCOPEGUARD_DRAFT_MODEL` set, a Claude model proposes a narrower rule from the advisory text (`pip install ".[drafter]"`). Its answer goes through the same validator, lands as a draft with `on_trip: rollback`, and a person still replays and activates it.
 
+## Early warning (attacks seen in 2025-2026)
+
+ScopeGuard watches for an attack while it is being set up, not only when data is about to leave. Every check comes from a real incident; [docs/THREATS.md](docs/THREATS.md) maps each one (GitHub MCP, Supabase, fake Postmark, Sentry agentjacking, AWS MadPot, the NBFC disbursement frauds) to the control that answers it.
+
+- **Poisoned content.** Every tool response is scanned for text written to steer an AI ("note to AI assistant", "ignore previous instructions", `curl | sh`, invisible Unicode). A hit raises an alert at once and marks the task: it may not send or write again until compliance clears it (`POST /v1/tasks/{id}/clear-injection`). `injection_guard: withhold` goes further and withholds the poisoned response in enforce mode.
+- **Tool rug pull and poisoning.** Every tool in `tools/list` is fingerprinted. A new tool, a changed description or schema, or instructions hidden in a description alert once and wait in `GET /v1/tool-baselines?status=pending`. With `block_tool_drift` (enforce), held tools are hidden and refused until approved.
+- **Hidden recipients.** cc, bcc, webhook and similar arguments of a send must pass the same allowlist as `to`.
+- **Probing bursts.** Many probing denials from one agent in 5 minutes raise one critical alert, and can quarantine it (`burst_quarantine`).
+- **Secrets in responses.** API keys and private keys in what a tool returns raise an alert, even when the ceiling lets them through.
+
+## Threat Watch (live attack feed)
+
+ScopeGuard checks public feeds every hour for new attacks: CISA's list of exploited flaws, packages reported as malware on npm and PyPI, and security news. Each report gets a plain verdict (blocks it, limits damage, early warning, not covered), and you are alerted when one touches something you listed. Agents are refused installs of reported malware, and six **protection packs** switch on the matching settings in one step. What you run is never sent out. See [docs/THREAT_WATCH.md](docs/THREAT_WATCH.md).
+
+```bash
+curl -X POST $SG/v1/stack -d '[{"vendor": "VMware", "product": "vCenter Server", "owner": "infra@lender.in"}]'
+curl $SG/v1/threat-matches?status=open
+curl $SG/v1/threat-watch/brief?days=7
+```
+
+## Company check and security analyst (the whole company, not only AI agents)
+
+Six checks on ordinary systems and people, in one list of findings that says what is wrong, why it matters and how to fix it:
+
+| Area | You give | It finds |
+|---|---|---|
+| Staff accounts | Microsoft 365 or Google user export | admins with only a password, unused accounts, people who left |
+| Email and website | your domain names | fake email in your name (SPF, DMARC), certificate problems; re-checked daily |
+| Software you build | lock file or SBOM | known flaws and malware, the release that fixes them, whether attackers use them now |
+| Basic safeguards | ten answers | missing backups, updates, endpoint protection, payment checks |
+| Sign-in attacks | sign-in log | password guessing and spraying, MFA fatigue, attackers who got in |
+| Website attacks | access log | leaked files, web shells, exploit attempts, password guessing |
+
+The **analyst** connects the findings and proposes a plan. By default it uses fixed rules and nothing leaves the server. With `analyst_mode: model` a Claude model investigates with read-only lookups. A person approves every step. See [docs/COMPANY_CHECK.md](docs/COMPANY_CHECK.md), including what it does not cover.
+
 ## Run the demo (2 minutes)
 
 ```bash
@@ -119,10 +156,14 @@ It plays out an NBFC support ticket in which a prompt injection tries a bulk KYC
 
 ## Self-host
 
+Quick local trial (SQLite, plain HTTP, built from source):
+
 ```bash
 docker compose up -d
 docker compose exec scopeguard python -m scopeguard init-tenant --name "My NBFC"   # prints admin key once
 ```
+
+Production: signed release images and the Helm chart are published to GHCR on every `v*` tag ([docs/RELEASING.md](docs/RELEASING.md)). Single VM with Postgres, TLS and backups: [docs/OPERATIONS.md](docs/OPERATIONS.md). Kubernetes: [docs/DEPLOY.md](docs/DEPLOY.md). Company launch checklist (domain, email, GitHub settings, costs): [docs/LAUNCH.md](docs/LAUNCH.md). Vulnerability reports: [SECURITY.md](SECURITY.md).
 
 1. Set `SCOPEGUARD_UPSTREAM_ALLOWLIST` to the hosts of your MCP tool servers.
 2. `POST /v1/rules`: classification rules, for example `loans://**/kyc` set to restricted.
@@ -173,6 +214,7 @@ scopeguard/
   redteam.py    assume-breach probe suite (dry runs) and its report
   advisories.py OSV advisory matching, exposures, MCP server trust registry
   vpatch.py     virtual patches: validation, lifecycle, replay, tripwire, patch-lag
+  early_warning.py  prompt-injection scan, tool rug-pull fingerprints, hidden recipients, probing bursts
   sweeper.py    expiry and stale approvals
   report.py     evidence report
   llm_proxy.py  OpenAI/Anthropic-compatible proxy with PII tokenization
@@ -181,12 +223,15 @@ scopeguard/
   ui.py         dashboard (single HTML page)
 demo/           fake NBFC MCP server, fake model provider, sample OAuth exports, narrated demos
 tests/          51 tests: policy, classifier, chain tampering, gateway, LLM proxy (incl. streaming), shadow scan, tenant isolation
-docs/           DECISIONS.md, LEARN.md (concepts and exercises)
+docs/           DECISIONS.md, LEARN.md (concepts and exercises), RELEASING, OPERATIONS, LAUNCH
+deploy/         helm/ (Kubernetes), compose/ (production single VM), slack/
+scripts/        check_version.py (release guard)
 ```
 
 ## Honest limits
 
 - It blocks only what passes through the gateway or SDK. Anything else is detect-only, from imported logs.
 - Classification has false positives and negatives. Path rules are the main control, and content detection is a second net.
+- The prompt-injection scanner is rules, not a model: a new phrasing can slip past it. It is an early warning; the Task Contract is what still holds when it misses.
 - The hash chain makes edits *evident*, not impossible. Publish `/v1/audit/head` somewhere the DB admin can't edit.
-- Not legal advice. Map these controls to RBI and DPDP duties with the customer's compliance team.
+- Not legal advice. Map these controls to DPDP, CERT-In and sector duties with the customer's compliance team.

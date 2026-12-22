@@ -16,6 +16,9 @@ from sqlalchemy.orm import Session
 from . import audit
 from . import engine as eng
 from .classify import LEVELS, glob_match
+from .compliance import PACKS
+from .detectors import DEFAULT_REGIONS, normalize_regions
+from .sectors import SECTORS, normalize_sectors
 from .db import Agent, Alert, ApiKey, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 from .gateway import get_db, upstream_allowed
 from .policy import Access, pair
@@ -43,6 +46,15 @@ PERMISSIONS = [
     ("POST", "/v1/advisories", {"admin", "compliance"}),
     ("PUT", "/v1/trust-registry", {"admin", "compliance"}),
     ("POST", "/v1/patches", {"admin", "compliance"}),
+    ("POST", "/v1/tool-baselines/", {"admin", "compliance"}),
+    ("POST", "/v1/tasks/{task_id}/clear-injection", {"admin", "compliance"}),
+    ("POST", "/v1/threat-watch/sync", {"admin", "compliance", "analyst"}),
+    ("PATCH", "/v1/threat-matches/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/stack", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/company/", {"admin", "compliance", "analyst"}),
+    ("PATCH", "/v1/findings/", {"admin", "compliance", "analyst"}),
+    ("POST", "/v1/cases", {"admin", "compliance", "analyst"}),  # approving an action also needs that action's role
+    ("POST", "/v1/sectors/", {"admin", "compliance"}),
 ]
 
 
@@ -133,7 +145,63 @@ class TenantPatch(BaseModel):
     llm_mode: str | None = None
     internal_domains: list[str] | None = None
     block_unverified_servers: bool | None = None
+    injection_guard: str | None = None
+    block_tool_drift: bool | None = None
+    burst_threshold: int | None = None
+    burst_quarantine: bool | None = None
+    threat_response: str | None = None
+    autorun_guard: str | None = None
+    analyst_mode: str | None = Field(default=None, pattern="^(rules|model)$")
+    pii_regions: list[str] | None = None
+    sectors: list[str] | None = None
     changed_by: str = "admin"
+
+    @field_validator("injection_guard")
+    @classmethod
+    def _guard(cls, v):
+        from .early_warning import GUARD_LEVELS
+        if v is not None and v not in GUARD_LEVELS:
+            raise ValueError(f"injection_guard must be one of {GUARD_LEVELS}")
+        return v
+
+    @field_validator("threat_response")
+    @classmethod
+    def _response(cls, v):
+        from .threatwatch import RESPONSES
+        if v is not None and v not in RESPONSES:
+            raise ValueError(f"threat_response must be one of {RESPONSES}")
+        return v
+
+    @field_validator("autorun_guard")
+    @classmethod
+    def _autorun(cls, v):
+        from .command_guard import GUARD_LEVELS
+        if v is not None and v not in GUARD_LEVELS:
+            raise ValueError(f"autorun_guard must be one of {GUARD_LEVELS}")
+        return v
+
+    @field_validator("burst_threshold")
+    @classmethod
+    def _burst(cls, v):
+        if v is not None and not 0 <= v <= 10_000:
+            raise ValueError("burst_threshold must be between 0 (off) and 10000")
+        return v
+
+    @field_validator("sectors")
+    @classmethod
+    def _sectors(cls, v):
+        if v is not None:
+            normalize_sectors(v)  # raises on an unknown sector
+            v = sorted({s.lower() for s in v})
+        return v
+
+    @field_validator("pii_regions")
+    @classmethod
+    def _regions(cls, v):
+        if v is not None:
+            normalize_regions(v)  # raises on an unknown region
+            v = sorted({r.lower() for r in v})
+        return v
 
     @field_validator("mode")
     @classmethod
@@ -155,7 +223,13 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
     return {"id": t.id, "name": t.name, "mode": t.mode, "approvals_enabled": t.approvals_enabled,
             "default_sensitivity": t.default_sensitivity, "slack_configured": bool(t.slack_webhook),
             "llm_mode": t.llm_mode, "internal_domains": t.internal_domains or [],
-            "block_unverified_servers": bool(t.block_unverified_servers)}
+            "block_unverified_servers": bool(t.block_unverified_servers),
+            "injection_guard": t.injection_guard or "block", "block_tool_drift": bool(t.block_tool_drift),
+            "burst_threshold": t.burst_threshold if t.burst_threshold is not None else 10,
+            "burst_quarantine": bool(t.burst_quarantine), "threat_response": t.threat_response or "shield",
+            "autorun_guard": t.autorun_guard or "alert", "analyst_mode": t.analyst_mode or "rules",
+            "pii_regions": t.pii_regions or list(DEFAULT_REGIONS),
+            "sectors": t.sectors or []}
 
 
 @router.patch("/tenant")
@@ -281,6 +355,61 @@ def list_barriers(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_d
             for b in db.execute(select(Barrier).where(Barrier.tenant_id == t.id)).scalars()]
 
 
+# ---------------------------------------------------------------- sector packs
+@router.get("/sectors")
+def list_sectors(t: Tenant = Depends(admin_tenant)):
+    """Every sector pack: who it is for, the data it detects, the compliance packs it maps to."""
+    from .sectors import summary
+    on = set(t.sectors or [])
+    return [{**summary(s), "enabled": s.id in on} for s in SECTORS.values()]
+
+
+@router.get("/sectors/{sector_id}")
+def get_sector(sector_id: str, t: Tenant = Depends(admin_tenant)):
+    """The full starter template: detectors, name labels, rules, walls, an example tool map and Task Contract."""
+    from .sectors import template
+    if sector_id not in SECTORS:
+        raise HTTPException(404, f"unknown sector; choose from {sorted(SECTORS)}")
+    return template(SECTORS[sector_id])
+
+
+class SectorApply(BaseModel):
+    changed_by: str = "admin"
+    rules: bool = True     # create the starter classification rules
+    barriers: bool = True  # create the starter walls
+
+
+@router.post("/sectors/{sector_id}/apply")
+def apply_sector(sector_id: str, body: SectorApply, t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    """Turn a sector pack on: its detectors start running, and its starter rules and walls
+    are added (skipping any pattern or wall the tenant already has). Safe to run twice."""
+    if sector_id not in SECTORS:
+        raise HTTPException(404, f"unknown sector; choose from {sorted(SECTORS)}")
+    s = SECTORS[sector_id]
+    t = db.get(Tenant, t.id)
+    t.sectors = sorted(set(t.sectors or []) | {sector_id})
+    have_rules = {r.pattern for r in db.execute(select(ResourceRule).where(ResourceRule.tenant_id == t.id)).scalars()}
+    have_walls = {(b.group_a, b.group_b) for b in db.execute(select(Barrier).where(Barrier.tenant_id == t.id)).scalars()}
+    new_rules, new_walls = [], []
+    if body.rules:
+        for r in s.rules:
+            if r["pattern"] not in have_rules:
+                db.add(ResourceRule(tenant_id=t.id, **r))
+                new_rules.append(r["pattern"])
+    if body.barriers:
+        for a, b, why in s.barriers:
+            a, b = pair(a, b)
+            if (a, b) not in have_walls:
+                db.add(Barrier(tenant_id=t.id, group_a=a, group_b=b, description=why))
+                new_walls.append([a, b])
+    db.commit()
+    out = {"sector": sector_id, "sectors": t.sectors, "rules_added": new_rules, "barriers_added": new_walls,
+           "compliance_packs": list(s.packs)}
+    eng.record_admin(db, t, body.changed_by, "sector/apply", out)
+    return out
+
+
 # ---------------------------------------------------------------- tasks (Task Contracts)
 class TaskIn(BaseModel):
     agent_id: str
@@ -328,7 +457,8 @@ def task_out(task: Task) -> dict:
             "max_sensitivity_read": task.max_sensitivity_read, "status": task.status,
             "broad_scope_reason": task.broad_scope_reason, "redteam": bool(task.redteam),
             "opened_at": audit.iso(task.opened_at), "expires_at": audit.iso(task.expires_at),
-            "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason}
+            "closed_at": audit.iso(task.closed_at) if task.closed_at else None, "close_reason": task.close_reason,
+            "injection_seen": bool(task.injection_seen), "injection_source": task.injection_source}
 
 
 @router.post("/tasks")
@@ -644,6 +774,188 @@ def get_registry(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db
                      for a in seen]}
 
 
+# ---------------------------------------------------------------- early warning
+@router.get("/tool-baselines")
+def list_tool_baselines(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
+                        status: str | None = None):
+    """Every MCP tool seen in tools/list, with its approved and pending definitions.
+    status=pending lists only the tools waiting for review (changed, new or poisoned)."""
+    from .db import ToolBaseline
+    from .early_warning import baseline_out
+    rows = db.execute(select(ToolBaseline).where(ToolBaseline.tenant_id == t.id)
+                      .order_by(ToolBaseline.server, ToolBaseline.tool)).scalars().all()
+    if status == "pending":
+        rows = [b for b in rows if b.status == "pending" or b.poisoned]
+    return [baseline_out(b) for b in rows]
+
+
+@router.post("/tool-baselines/{baseline_id}/approve")
+def approve_tool_baseline(baseline_id: str, body: Actor, t: Tenant = Depends(admin_tenant),
+                          db: Session = Depends(get_db)):
+    """A human read the new definition and accepts it; it becomes the baseline."""
+    from .db import ToolBaseline
+    from .early_warning import approve_tool, baseline_out
+    b = owned(db, ToolBaseline, baseline_id, t)
+    before = baseline_out(b)
+    approve_tool(b, body.by)
+    db.commit()
+    eng.record_admin(db, t, body.by, "tool-baseline/approve",
+                     {"baseline_id": b.id, "server": b.server, "tool": b.tool, "reason": body.reason,
+                      "was_status": before["status"], "was_poisoned": before["poisoned"]})
+    return baseline_out(b)
+
+
+@router.post("/tasks/{task_id}/clear-injection")
+def clear_injection(task_id: str, body: Actor, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """A human checked the content that tripped the injection scanner and judged it harmless,
+    so the task may send and write again. The alert and the audit trail stay."""
+    task = owned(db, Task, task_id, t)
+    was = task.injection_source
+    task.injection_seen, task.injection_source = False, None
+    db.commit()
+    eng.record_admin(db, t, body.by, "task/clear-injection", {"source": was, "reason": body.reason},
+                     task_id=task.id, agent_id=task.agent_id)
+    return task_out(task)
+
+
+# ---------------------------------------------------------------- threat watch
+@router.get("/threat-watch")
+def threat_watch(days: int = Query(30, ge=1, le=365), t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    """The world picture for this tenant: counts by verdict, feed health, open matches, packs."""
+    from . import threatwatch as tw
+    return tw.overview(db, t, days)
+
+
+@router.get("/threat-watch/brief")
+def threat_brief(days: int = Query(7, ge=1, le=90), t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return PlainTextResponse(tw.brief(db, t, days), media_type="text/markdown")
+
+
+@router.post("/threat-watch/sync")
+def threat_sync(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Check the feeds now instead of waiting for the hourly run. At most once every 5 minutes."""
+    from . import threatwatch as tw
+    return tw.sync(db)
+
+
+@router.get("/threats")
+def list_threats(days: int = Query(30, ge=1, le=365), verdict: str | None = None, source: str | None = None,
+                 limit: int = Query(100, ge=1, le=1000), t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return tw.list_threats(db, days, verdict, source, limit)
+
+
+class StackIn(BaseModel):
+    vendor: str = Field("", max_length=100)
+    product: str = Field("", max_length=200)
+    ecosystem: str = Field("", pattern="^(npm|PyPI|)$")
+    package: str = Field("", max_length=214)
+    version: str = Field("", max_length=100)
+    server_name: str = Field("", max_length=200)
+    owner: str = Field("", max_length=200)
+
+    @model_validator(mode="after")
+    def _one_kind(self):
+        from .threatwatch import product_error
+        if bool(self.product) == bool(self.package):
+            raise ValueError("give either a product (with its vendor) or a package (with its ecosystem)")
+        if self.package and not self.ecosystem:
+            raise ValueError("a package needs ecosystem npm or PyPI")
+        if self.product and product_error(self.product, self.vendor):
+            raise ValueError(product_error(self.product, self.vendor))
+        return self
+
+
+def stack_out(i) -> dict:
+    return {"id": i.id, "vendor": i.vendor, "product": i.product, "ecosystem": i.ecosystem, "package": i.package,
+            "version": i.version, "server_name": i.server_name, "owner": i.owner}
+
+
+@router.post("/stack")
+def add_stack(body: list[StackIn], t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """List what you run. Stays in this database; the feeds are compared here."""
+    from . import threatwatch as tw
+    from .db import StackItem
+    rows = [StackItem(tenant_id=t.id, **x.model_dump()) for x in body]
+    db.add_all(rows)
+    db.commit()
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "stack/add", {"items": [stack_out(r) for r in rows]})
+    new = tw.match_tenant(db, t)
+    # A misspelt product would sit here silently and never match, so say when no report has named it.
+    unseen = [f"{r.vendor} {r.product}".strip() for r in rows if r.product and not tw.seen_in_catalog(db, r)]
+    return {"items": [stack_out(r) for r in rows], "new_matches": len(new), "not_seen_in_catalog": unseen}
+
+
+@router.get("/stack")
+def list_stack(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from .db import StackItem
+    return [stack_out(i) for i in db.execute(select(StackItem).where(StackItem.tenant_id == t.id)
+                                             .order_by(StackItem.created_at)).scalars()]
+
+
+@router.delete("/stack/{item_id}")
+def delete_stack(item_id: str, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from sqlalchemy import delete
+
+    from .db import StackItem, ThreatMatch
+    i = owned(db, StackItem, item_id, t)
+    out = stack_out(i)
+    # Its matches go too, so adding the item back checks it afresh. The alerts stay in the audit log.
+    db.execute(delete(ThreatMatch).where(ThreatMatch.tenant_id == t.id, ThreatMatch.stack_id == i.id))
+    db.delete(i)
+    db.commit()
+    eng.record_admin(db, t, db.info.get("via_key", "admin"), "stack/remove", {"item": out})
+    return {"removed": out}
+
+
+@router.get("/threat-matches")
+def list_threat_matches(status: str | None = None, t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    return tw.list_matches(db, t, status)
+
+
+class MatchPatch(BaseModel):
+    status: str = Field(pattern="^(open|resolved|not_affected)$")
+    by: str = Field(min_length=1)
+    reason: str = Field(min_length=3)
+
+
+@router.patch("/threat-matches/{match_id}")
+def patch_threat_match(match_id: str, body: MatchPatch, t: Tenant = Depends(admin_tenant),
+                       db: Session = Depends(get_db)):
+    from . import threatwatch as tw
+    from .db import Threat, ThreatMatch
+    m = owned(db, ThreatMatch, match_id, t)
+    m.status, m.decided_by, m.reason = body.status, body.by, body.reason
+    db.commit()
+    eng.record_admin(db, t, body.by, "threat-match/" + body.status,
+                     {"match": m.id, "threat": m.threat_key, "subject": m.subject, "reason": body.reason})
+    return tw.match_out(m, db.get(Threat, m.threat_key))
+
+
+@router.get("/packs")
+def list_packs(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
+    """Protection packs, what each would change, and what is still missing for it to work."""
+    from . import packs
+    return packs.pack_list(db, t)
+
+
+class PackIn(BaseModel):
+    by: str = Field(min_length=1)
+
+
+@router.post("/packs/{pack_id}/{what}")
+def switch_pack(pack_id: str, what: str, body: PackIn, t: Tenant = Depends(admin_tenant),
+                db: Session = Depends(get_db)):
+    from . import packs
+    if pack_id not in packs.PACKS or what not in ("enable", "disable"):
+        raise HTTPException(404, "No such pack")
+    return (packs.enable if what == "enable" else packs.disable)(db, db.get(Tenant, t.id), pack_id, body.by)
+
+
 # ---------------------------------------------------------------- virtual patches
 class PatchIn(BaseModel):
     name: str
@@ -896,9 +1208,10 @@ async def slack_actions(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/reports/compliance")
 def compliance_report(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
-                      framework: str = Query("all", pattern="^(all|rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001)$"),
+                      framework: str = Query("all", pattern="^(all|sector|" + "|".join(PACKS) + ")$"),
                       format: str = Query("json", pattern="^(json|md)$")):
-    """Evidence mapped to RBI IT governance, RBI IT outsourcing, DPDP, SEBI CSCRF or ISO/IEC 42001."""
+    """Evidence mapped to one framework (compliance.PACKS), every framework (all), or the
+    frameworks for the tenant's sectors plus DPDP and CERT-In (sector)."""
     from .compliance import build_pack, pack_markdown
     r = build_pack(db, t, framework)
     return PlainTextResponse(pack_markdown(r), media_type="text/markdown") if format == "md" else r

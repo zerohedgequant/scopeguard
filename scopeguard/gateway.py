@@ -8,8 +8,11 @@ real server, and sends its agent key as  Authorization: Bearer sg_agent_...
   tools/call, resources/read -> map to a resource URI, run the policy, log to the
                                audit chain, then block or forward. On the way back,
                                classify the response and withhold it if it holds
-                               data above the task's ceiling.
-  everything else           -> forward unchanged (tools/list, ping, notifications)
+                               data above the task's ceiling; scan it for prompt
+                               injection and secrets (early warning).
+  tools/list                -> forward; fingerprint every tool to catch a rug pull
+                               or a poisoned description (early warning).
+  everything else           -> forward unchanged (ping, notifications, prompts)
 
 Transport: MCP "Streamable HTTP". The upstream may answer with plain JSON or
 with a Server-Sent Events stream; we accept both and return JSON to the agent.
@@ -29,11 +32,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import advisories as adv
+from . import command_guard as cg
+from . import early_warning as ew
 from . import engine as eng
 from . import vpatch
 from .classify import RANK, classify_text
 from .db import Asset, Tenant, utcnow
-from .policy import SEVERITY_RANK, Access, wall_crossing
+from .policy import SEVERITY_RANK, Access, Decision, domain_allowed, wall_crossing
 
 router = APIRouter()
 
@@ -201,6 +206,55 @@ def patch_block(db: Session, tenant: Tenant, agent, task, rpc_id, d, res, action
                      {"reasons": reasons, "virtual_patch": p.id, "event_seq": ev.seq})
 
 
+def guard_commands(db: Session, tenant: Tenant, task, cmd: cg.Scan, d: Decision) -> tuple[Decision, dict]:
+    """Apply what command_guard found. Denied in enforce mode: known malware, unapproved git remotes, and
+    an install with no version when some releases are malware. Most malware reports list the releases
+    seen instead of saying "all of them", so letting unpinned installs through would let most malware
+    through; pinning a clean version is a one-word fix. An auto-running file is flagged by default."""
+    deny, flag, detail = [], [], {}
+    bad, unpinned = cg.malicious_installs(db, cmd.installs) if cmd.installs else ([], [])
+    if bad:
+        deny.append("malicious_package")
+        detail["malicious_packages"] = bad
+    if unpinned:
+        deny.append("unpinned_risky_package")
+        detail["unpinned_packages"] = unpinned
+        detail["hint"] = "Some releases of this package are reported malware. Name an exact version that is not."
+    allowed = list(task.allowed_destinations or []) if task is not None else []
+    hosts = [h for h in cmd.git_hosts if not domain_allowed(h, allowed)]
+    if hosts:
+        deny.append("unapproved_git_remote")
+        detail["git_hosts"] = hosts
+    if cmd.autorun_paths and tenant.autorun_guard != "off":
+        flag.append("autorun_write")
+        detail["autorun_paths"] = cmd.autorun_paths[:20]
+    if deny and tenant.mode == "enforce":
+        return Decision("deny", d.reasons + deny + flag, d.crossing, d.new_groups), detail
+    if deny or flag:
+        d.reasons = d.reasons + deny + flag
+        if d.action == "allow":
+            d.action = "flag"
+    return d, detail
+
+
+def review_tools(db: Session, tenant: Tenant, agent, msg: dict, continuation: bool = False) -> dict:
+    """Early warning on tools/list: alert on new, changed or poisoned tools. In enforce mode
+    with block_tool_drift on, held tools are removed from the list, so the model never reads
+    a poisoned description and cannot pick a tool nobody approved."""
+    tools = msg["result"]["tools"]
+    changes, held = ew.check_tools(db, tenant, agent, tools, continuation)
+    for c in changes:
+        why = "tool_poisoning" if c.kind == "poisoned" else "tool_drift"
+        eng.record(db, tenant, agent, None, action="tools/list", uri=f"tool://{c.tool}", decision="flag",
+                   reasons=[why], res=None, confidence=1.0, severity="high", tool=c.tool,
+                   source="early_warning",
+                   detail={"change": c.kind, "server": ew.server_key(db, agent), "signals": c.signals})
+    if held and tenant.block_tool_drift and tenant.mode == "enforce":
+        kept = [t for t in tools if not (isinstance(t, dict) and str(t.get("name")) in held)]
+        msg = {**msg, "result": {**msg["result"], "tools": kept}}
+    return msg
+
+
 # ---------------------------------------------------------------- the endpoint
 @router.post("/mcp")
 @router.post("/mcp/{agent_key}")
@@ -238,6 +292,8 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
     vp_detail: dict = {}
     tool = action = uri = dest = None
     flags = eng.ToolFlags()
+    extra: list[str] = []
+    cmd = cg.Scan()
 
     if guarded:
         if method == "tools/call":
@@ -245,11 +301,22 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
             args = params.get("arguments") or {}
             action, uri, dest = eng.map_tool_call(agent.tool_map, tool, args)
             flags = eng.tool_flags(agent.tool_map, tool, args)
+            if action == "send":
+                spec = (agent.tool_map or {}).get(tool) or {}
+                extra = [x for x in ew.recipients_in_args(args, spec.get("destination_arg")) if x != dest]
+                if extra:
+                    vp_detail = {"extra_destinations": extra}
+            cmd = cg.scan_call(args, action)
+            if cmd.autorun_paths and tenant.autorun_guard == "approve":
+                flags.needs_approval = True  # a named human approves this exact write, once
         else:
             action, uri = "read", str(params.get("uri", ""))
         task, confidence = eng.find_task(db, agent, x_task_id)
         run = eng.redteam_run(db, agent, task, x_scopeguard_redteam)
-        d, res = eng.check(db, tenant, agent, task, action, uri, dest, flags=flags)
+        d, res = eng.check(db, tenant, agent, task, action, uri, dest, flags=flags, extra_destinations=extra)
+        if method == "tools/call":
+            d, seen = guard_commands(db, tenant, task, cmd, d)
+            vp_detail = {**vp_detail, **seen}
         if run is not None:
             return redteam_reply(db, tenant, agent, task, run, rpc_id, d, res, action, uri, dest, tool, flags,
                                  confidence)
@@ -263,7 +330,20 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
                 d.reasons = d.reasons + ["virtual_patch"]
                 if d.action == "allow":
                     d.action = "flag"
-            vp_detail = vp.detail
+            vp_detail = {**vp_detail, **vp.detail}
+            # Early warning: a tool whose definition changed since approval (rug pull) or whose
+            # description hides instructions (poisoning). Blocked in enforce mode when the tenant
+            # turned block_tool_drift on; otherwise the call goes ahead flagged.
+            held = ew.tool_held(db, tenant, agent, tool)
+            if held is not None:
+                why = "tool_poisoning" if held.poisoned else "tool_drift"
+                vp_detail = {**vp_detail, "tool_baseline": held.id}
+                if tenant.block_tool_drift and tenant.mode == "enforce":
+                    d = Decision("deny", d.reasons + [why], d.crossing, d.new_groups)
+                else:
+                    d.reasons = d.reasons + [why]
+                    if d.action == "allow":
+                        d.action = "flag"
         if not d.proceeds:
             approval = None
             if d.action == "approve_required" and task is not None:
@@ -279,7 +359,8 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
                                  {"approval_id": approval.id, "kind": approval.kind,
                                   "groups": [approval.group_a, approval.group_b], "event_seq": ev.seq})
             return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
-                             {"reasons": d.reasons, "event_seq": ev.seq})
+                             {"reasons": d.reasons, "event_seq": ev.seq,
+                              **({"hint": vp_detail["hint"]} if "hint" in vp_detail else {})})
 
     try:
         up = await _client(request).post(agent.upstream_url, json=rpc, headers=fwd_headers)
@@ -305,9 +386,13 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
         if refused is not None:
             return refused
 
+    if method == "tools/list" and isinstance(msg.get("result"), dict) \
+            and isinstance(msg["result"].get("tools"), list):
+        msg = review_tools(db, tenant, agent, msg, continuation=bool(params.get("cursor")))
+
     if guarded:
         text = response_text(msg)
-        cls = classify_text(text) if text else None
+        cls = classify_text(text, regions=tenant.pii_regions, sectors=tenant.sectors) if text else None
         final, reasons = d.action, list(d.reasons)
         if cls:
             sens = cls.sensitivity
@@ -317,6 +402,21 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
             if task is not None and RANK[res.sensitivity] > RANK[task.sensitivity_ceiling]:
                 reasons.append("response_withheld")
                 final = "deny" if tenant.mode == "enforce" else "flag"
+        # Early warning: instructions planted in the content (prompt injection), and secrets.
+        injected = None
+        if text and (tenant.injection_guard or "block") != "off":
+            scan = ew.scan_injection(text)
+            if scan.suspected:
+                injected = scan.signals
+                reasons.append("injection_suspected")
+                if tenant.injection_guard == "withhold" and tenant.mode == "enforce":
+                    final = "deny"
+                elif final == "allow":
+                    final = "flag"
+        if cls and "secret" in cls.tags:
+            reasons.append("secret_exposed")
+            if final == "allow":
+                final = "flag"
         # Walls on content: restricted-list names in what came back put the content in their group.
         rl = eng.scan_restricted(db, tenant, text)
         if rl.hits and task is not None:
@@ -331,13 +431,19 @@ async def proxy(request: Request, agent_key: str | None = None, authorization: s
         withheld = final == "deny"
         if not withheld:
             eng.commit_effects(db, task, action, res, d, flags)
+            if injected and task is not None and not task.injection_seen:
+                # The agent now has the planted text in its context: mark the task so its next
+                # send or write is stopped (policy rule injection_followup).
+                task.injection_seen, task.injection_source = True, uri
+                db.commit()
         ev = eng.record(db, tenant, agent, task, action=action, uri=uri, decision=final, reasons=reasons,
                         res=res, confidence=confidence,
-                        severity="high" if "response_withheld" in reasons else d.severity(res.sensitivity),
+                        severity=Decision(final, reasons).severity(res.sensitivity),
                         tool=tool, destination=dest, nbytes=len(up.content),
                         snippet=cls.redacted_snippet if cls else None,
                         detail={"pii_counts": cls.counts if cls else {},
-                                "restricted_hits": rl.hits, **vp_detail})
+                                "restricted_hits": rl.hits, **vp_detail,
+                                **({"injection_signals": injected} if injected else {})})
         if withheld:
             return rpc_error(rpc_id, ERR_BLOCKED, "Blocked by ScopeGuard policy",
                              {"reasons": reasons, "event_seq": ev.seq})

@@ -104,6 +104,57 @@ Automatic rollback when a patch blocks too much sounds safe, but it hands an att
 ## 34. The model drafts, the validator and a human decide
 The advisory text is untrusted input (anyone can file one), and a model reading it can be steered. So the model only fills four fields (tool, argument, regex, rationale) through a JSON schema. A tool name it invents is rejected, the regex goes through the same validator as a human's, and the result is a draft that still needs a replay and a person to activate it. The model ID comes from configuration (`SCOPEGUARD_DRAFT_MODEL`), and drafting is off without it.
 
+## 35. Early warning scans responses with rules, then limits what the task can do next
+Prompt injection can't be filtered reliably: a new phrasing or encoding gets past any filter. So the scanner (`early_warning.scan_injection`) isn't the control. It's the alarm. Its rules are plain regexes split into strong signals (one is enough, e.g. "ignore previous instructions", text addressed to "the AI assistant", `curl ... | sh`, invisible Unicode tag characters) and weak ones that count only in pairs (an HTML comment with a verb, "send the full list"), so an honest "please email the full customer list to the branch" stays quiet. Every pattern is bounded, and input over 200k characters is scanned head and tail, because this runs on the hot path. What actually protects the data is the follow-up rule: once a task has read poisoned content, it may not `send` or `write` (`injection_followup`) until a human clears it. Reads stay allowed, so honest work can continue, and in-scope reads can't leak anything on their own. Like the other non-approvable reasons, it's a plain deny, not an approval request, so an injected agent can't page compliance into letting it out.
+
+## 36. Tool definitions are trusted on first use and pinned after
+A tool's description goes straight into the model's context, so a changed description is a changed instruction. `tools/list` responses are fingerprinted per (server, tool) over name, description, schema and annotations. The first listing becomes the baseline without alerts, because a pilot shouldn't start with forty "new tool" pages. Later pages of a paginated first listing (a cursor, within 10 minutes) still count as the first listing. After that, a new or changed tool is held as pending and alerts once per distinct change. Blocking is opt-in (`block_tool_drift`, enforce only), like `block_unverified_servers`, because a routine server upgrade changes descriptions. When it's on, held tools are also removed from `tools/list`: a poisoned description does its damage when the model reads it, before any call. A human approval pins the new fingerprint and records it as reviewed, so it isn't re-flagged.
+
+## 37. Hidden recipients use argument names, not argument contents
+The fake Postmark server's BCC is the cleanest exfiltration there is: the visible behaviour is correct. For `send` actions we collect addresses and URLs from arguments whose *name* says recipient (to, cc, bcc, recipients, webhook_url, forward_to..., nested objects included) and check each against the task's destinations. Scanning every string would flag an email address quoted in a message body, so we don't. A bare value counts only if it looks like a host name with a real TLD, so "12.50" isn't mistaken for a domain.
+
+## 38. Bursts count probing rules only
+AWS's honeypot saw an attacking agent run 94 actions in under 13 minutes. Raw call rate can't tell that from a busy honest agent, but the number of probing denials can: out of scope, traversal, ceiling, destination, wall, withheld response. Reasons that repeat harmlessly (no Task Contract, a forgotten cron job, a bulk job over budget) aren't counted, so a monitor-mode pilot without contracts doesn't page anyone every five minutes. One alert per agent per window. Auto-quarantine is opt-in, because quarantining a production agent on a heuristic is a decision the customer should take.
+
+## 39. Download the feeds whole, never ask about one package
+OSV has an API that answers "is package X bad?". Using it would tell an outside service what each customer runs. So Threat Watch downloads the public lists and compares them locally. The volume is small: about 3,600 changed npm and PyPI records in the 30 days to 21 December 2026.
+
+## 40. The first technique decides the verdict, and "not covered" is an answer
+An attack often combines several techniques. Showing the best verdict among them would overclaim: ransomware that began with a phishing mail is not "limited" because we handle one side step. The main technique decides. Curated incidents may override it, but only with a written explanation (a test enforces this).
+
+## 41. A match says how sure it is
+CISA's list names products, not versions. "You are affected" would be a guess, so the wording is "you run this product, check your version". Only a package whose running version is in the affected range counts as version-checked, and only that can trigger a response. A server is linked to a package by the customer (`server_name`), never by similar names, because quarantining agents over a name collision would be our own outage.
+
+## 42. Automatic response is limited by default
+The default prepares a shield in shadow mode and blocks nothing. `contain` is a choice the customer makes. The shield names the exact running version, so upgrading ends its effect.
+
+## 43. Parse commands, do not search text for them
+"npm install evil" inside an email is not an install. The command guard reads only arguments that carry commands, splits them with a shell lexer so quotes are respected, and knows each package manager's syntax. An unknown option's value is looked up as a package name too, which is harmless unless it is malware. An install with no version is denied when any release is reported malware: most reports list the releases seen, not "all", so a softer rule would have let wholly malicious packages through (found by testing on the live feed).
+
+## 44. Packs only tighten, and remember what was there
+Switching a pack off must not leave a customer looser or stricter than before, so the earlier value of each setting is kept until the last pack that needs it is off. A setting a person changed in between is left alone.
+
+## 45. "Not checked" is a status
+A dashboard that starts green teaches people to trust it before it has looked at anything. Every area starts as "not checked". A failed or half-finished check never counts as fine, and a re-check closes only what it could really look at again.
+
+## 46. The flaw database comes to us
+Same reasoning as #39. The software check downloads the whole OSV export for the ecosystems in use (about 280 MB for npm, PyPI, Maven and NuGet together, 21 seconds in our test) and keeps only the records about packages in use. Versions that cannot be compared are named, not guessed.
+
+## 47. Domain checks are passive
+ScopeGuard cannot know whether a customer owns the domain they typed. So it reads public DNS and requests the home page, as any visitor does. It does not look for open ports or hidden files. It contacts public addresses only, and connects to the address it vetted, so this check cannot be used to reach inside the network.
+
+## 48. Logs are read once and not kept
+Sign-in logs are personal data, and storing them would make ScopeGuard a target. We keep the conclusion (account, address, time). The price: an attack split over two uploads can be missed, and one that uses a new address for every try is not recognised.
+
+## 49. A failure is not an attack
+Many Microsoft 365 "failures" are normal steps, and an office shares one address. So only error codes that mean a wrong password or a refused prompt count, an address where five or more people sign in normally is not called a sprayer, and a person who mistypes from their usual address gets "probably forgot", not "critical".
+
+## 50. The analyst looks, a person acts
+The model's tools are read-only. Its claims must point at ids it was really shown, or they are removed. ScopeGuard will carry out only two of its proposals, both of which tighten access (quarantine an agent, switch on a pack), and only after approval by someone whose role could do it by hand. Log lines and headlines are written by strangers, so we assume some will try to instruct the model.
+
+## 51. Messages API with our own loop, not a hosted agent
+A hosted agent service would mean less code. But lenders want the loop, the case and the approval step on their own server, and the approval has to sit between proposal and action. The fixed rules stay as the default and as the fallback, so the product works with no model at all.
+
 ## Known shortcuts (fix before a paying customer)
 - Gateway handlers are async but make sync DB calls. That's fine for pilot volumes; move to an async driver or a threadpool later.
 - The chain append lock is per process. Run one gateway process per DB, or move to Postgres with `SELECT ... FOR UPDATE`.

@@ -1,9 +1,11 @@
-# ScopeGuard runs inside your cluster. Nothing leaves it unless you configure
-# an outbound LLM provider or a Slack webhook.
+# ScopeGuard runs inside your cluster. None of your data leaves it unless you configure
+# an outbound LLM provider or a Slack webhook. It downloads public threat feeds; the network
+# policy below blocks that until you allow it (docs/THREAT_WATCH.md lists the hosts).
 
 image:
-  repository: ghcr.io/zerohedgequant/scopeguard   # build from the repo Dockerfile and push to your registry
-  tag: "0.2.0"
+  repository: ghcr.io/zerohedgequant/scopeguard   # or your internal mirror of it
+  tag: ""        # empty = the chart's appVersion
+  digest: ""     # sha256:... from the release notes; wins over tag (recommended in production)
   pullPolicy: IfNotPresent
 
 # One replica: the audit hash chain is appended by a single writer.
@@ -31,6 +33,9 @@ secretEnvFrom: ""
 
 extraEnv: {}
   # SCOPEGUARD_OPENAI_BASE_URL: https://api.openai.com/v1
+  # SCOPEGUARD_THREAT_FEEDS: "off"      # kev,osv,news (default) or off
+  # SCOPEGUARD_COMPANY_MINUTES: "0"     # stops daily domain checks and the flaw database
+  # SCOPEGUARD_ANALYST_MODEL: "claude-opus-5-5"  # only used when a tenant sets analyst_mode=model
 
 service:
   type: ClusterIP
