@@ -1,0 +1,2 @@
+# An invented key (the alphabet, then 1234) that tests/test_sectors.py uses to check that keys are redacted.
+416cf242fcf23083e4d127e5c55a25f5c24656ee:tests/test_sectors.py:stripe-access-token:55
