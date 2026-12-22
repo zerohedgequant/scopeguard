@@ -207,7 +207,7 @@ def model_name() -> str:
 
 def ask_model(db: Session, tenant: Tenant, case: Case) -> tuple[dict, set[str], str]:
     """The loop: the model asks for lookups, we run them, until it writes the report."""
-    vault = Vault()
+    vault = Vault(regions=tenant.pii_regions, sectors=tenant.sectors)
     q = case.question.strip() or "Go through everything that is known and tell me what to do first."
     messages: list = [{"role": "user", "content": vault.tokenize(q)}]
     seen: set[str] = set()

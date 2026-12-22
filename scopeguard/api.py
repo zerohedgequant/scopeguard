@@ -16,6 +16,9 @@ from sqlalchemy.orm import Session
 from . import audit
 from . import engine as eng
 from .classify import LEVELS, glob_match
+from .compliance import PACKS
+from .detectors import DEFAULT_REGIONS, normalize_regions
+from .sectors import SECTORS, normalize_sectors
 from .db import Agent, Alert, ApiKey, Approval, Asset, Barrier, Event, ResourceRule, Task, Tenant, utcnow
 from .gateway import get_db, upstream_allowed
 from .policy import Access, pair
@@ -51,6 +54,7 @@ PERMISSIONS = [
     ("POST", "/v1/company/", {"admin", "compliance", "analyst"}),
     ("PATCH", "/v1/findings/", {"admin", "compliance", "analyst"}),
     ("POST", "/v1/cases", {"admin", "compliance", "analyst"}),  # approving an action also needs that action's role
+    ("POST", "/v1/sectors/", {"admin", "compliance"}),
 ]
 
 
@@ -148,6 +152,8 @@ class TenantPatch(BaseModel):
     threat_response: str | None = None
     autorun_guard: str | None = None
     analyst_mode: str | None = Field(default=None, pattern="^(rules|model)$")
+    pii_regions: list[str] | None = None
+    sectors: list[str] | None = None
     changed_by: str = "admin"
 
     @field_validator("injection_guard")
@@ -181,6 +187,22 @@ class TenantPatch(BaseModel):
             raise ValueError("burst_threshold must be between 0 (off) and 10000")
         return v
 
+    @field_validator("sectors")
+    @classmethod
+    def _sectors(cls, v):
+        if v is not None:
+            normalize_sectors(v)  # raises on an unknown sector
+            v = sorted({s.lower() for s in v})
+        return v
+
+    @field_validator("pii_regions")
+    @classmethod
+    def _regions(cls, v):
+        if v is not None:
+            normalize_regions(v)  # raises on an unknown region
+            v = sorted({r.lower() for r in v})
+        return v
+
     @field_validator("mode")
     @classmethod
     def _mode(cls, v):
@@ -205,7 +227,9 @@ def get_tenant(t: Tenant = Depends(admin_tenant)):
             "injection_guard": t.injection_guard or "block", "block_tool_drift": bool(t.block_tool_drift),
             "burst_threshold": t.burst_threshold if t.burst_threshold is not None else 10,
             "burst_quarantine": bool(t.burst_quarantine), "threat_response": t.threat_response or "shield",
-            "autorun_guard": t.autorun_guard or "alert", "analyst_mode": t.analyst_mode or "rules"}
+            "autorun_guard": t.autorun_guard or "alert", "analyst_mode": t.analyst_mode or "rules",
+            "pii_regions": t.pii_regions or list(DEFAULT_REGIONS),
+            "sectors": t.sectors or []}
 
 
 @router.patch("/tenant")
@@ -329,6 +353,61 @@ def create_barrier(body: BarrierIn, t: Tenant = Depends(admin_tenant), db: Sessi
 def list_barriers(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db)):
     return [{"id": b.id, "group_a": b.group_a, "group_b": b.group_b, "description": b.description}
             for b in db.execute(select(Barrier).where(Barrier.tenant_id == t.id)).scalars()]
+
+
+# ---------------------------------------------------------------- sector packs
+@router.get("/sectors")
+def list_sectors(t: Tenant = Depends(admin_tenant)):
+    """Every sector pack: who it is for, the data it detects, the compliance packs it maps to."""
+    from .sectors import summary
+    on = set(t.sectors or [])
+    return [{**summary(s), "enabled": s.id in on} for s in SECTORS.values()]
+
+
+@router.get("/sectors/{sector_id}")
+def get_sector(sector_id: str, t: Tenant = Depends(admin_tenant)):
+    """The full starter template: detectors, name labels, rules, walls, an example tool map and Task Contract."""
+    from .sectors import template
+    if sector_id not in SECTORS:
+        raise HTTPException(404, f"unknown sector; choose from {sorted(SECTORS)}")
+    return template(SECTORS[sector_id])
+
+
+class SectorApply(BaseModel):
+    changed_by: str = "admin"
+    rules: bool = True     # create the starter classification rules
+    barriers: bool = True  # create the starter walls
+
+
+@router.post("/sectors/{sector_id}/apply")
+def apply_sector(sector_id: str, body: SectorApply, t: Tenant = Depends(admin_tenant),
+                 db: Session = Depends(get_db)):
+    """Turn a sector pack on: its detectors start running, and its starter rules and walls
+    are added (skipping any pattern or wall the tenant already has). Safe to run twice."""
+    if sector_id not in SECTORS:
+        raise HTTPException(404, f"unknown sector; choose from {sorted(SECTORS)}")
+    s = SECTORS[sector_id]
+    t = db.get(Tenant, t.id)
+    t.sectors = sorted(set(t.sectors or []) | {sector_id})
+    have_rules = {r.pattern for r in db.execute(select(ResourceRule).where(ResourceRule.tenant_id == t.id)).scalars()}
+    have_walls = {(b.group_a, b.group_b) for b in db.execute(select(Barrier).where(Barrier.tenant_id == t.id)).scalars()}
+    new_rules, new_walls = [], []
+    if body.rules:
+        for r in s.rules:
+            if r["pattern"] not in have_rules:
+                db.add(ResourceRule(tenant_id=t.id, **r))
+                new_rules.append(r["pattern"])
+    if body.barriers:
+        for a, b, why in s.barriers:
+            a, b = pair(a, b)
+            if (a, b) not in have_walls:
+                db.add(Barrier(tenant_id=t.id, group_a=a, group_b=b, description=why))
+                new_walls.append([a, b])
+    db.commit()
+    out = {"sector": sector_id, "sectors": t.sectors, "rules_added": new_rules, "barriers_added": new_walls,
+           "compliance_packs": list(s.packs)}
+    eng.record_admin(db, t, body.changed_by, "sector/apply", out)
+    return out
 
 
 # ---------------------------------------------------------------- tasks (Task Contracts)
@@ -1129,9 +1208,10 @@ async def slack_actions(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/reports/compliance")
 def compliance_report(t: Tenant = Depends(admin_tenant), db: Session = Depends(get_db),
-                      framework: str = Query("all", pattern="^(all|rbi-itgov|rbi-outsourcing|dpdp|sebi-cscrf|iso42001)$"),
+                      framework: str = Query("all", pattern="^(all|sector|" + "|".join(PACKS) + ")$"),
                       format: str = Query("json", pattern="^(json|md)$")):
-    """Evidence mapped to RBI IT governance, RBI IT outsourcing, DPDP, SEBI CSCRF or ISO/IEC 42001."""
+    """Evidence mapped to one framework (compliance.PACKS), every framework (all), or the
+    frameworks for the tenant's sectors plus DPDP and CERT-In (sector)."""
     from .compliance import build_pack, pack_markdown
     r = build_pack(db, t, framework)
     return PlainTextResponse(pack_markdown(r), media_type="text/markdown") if format == "md" else r

@@ -1,3 +1,6 @@
+from scopeguard.compliance import PACKS
+
+
 def H(k):
     return {"Authorization": f"Bearer {k}"}
 
@@ -15,7 +18,7 @@ def test_compliance_packs(env):
     assert by["DPDP-3"]["status"] == "gap"            # no shadow AI scan yet
     assert by["DPDP-2"]["ref"] == "Act s.8(5)"
     allp = env.get("/v1/reports/compliance")
-    assert {x["framework"] for x in allp["packs"]} == {"rbi-itgov", "rbi-outsourcing", "dpdp", "sebi-cscrf", "iso42001"}
+    assert {x["framework"] for x in allp["packs"]} == set(PACKS)
     md = env.c.get("/v1/reports/compliance?format=md&framework=rbi-itgov", headers=env.admin).text
     assert "RBI Master Direction on IT Governance" in md and "not legal advice" in md
 

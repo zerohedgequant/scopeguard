@@ -5,6 +5,7 @@
     python -m scopeguard verify --tenant ten_...
     python -m scopeguard redteam --admin-key ... --agent-id agt_... --agent-key ...
     python -m scopeguard threats sync | import FILE | brief --tenant ten_...
+    python -m scopeguard sectors [--demo] [--sector health]
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ def main() -> None:
     it.add_argument("--name", required=True)
     it.add_argument("--mode", default="monitor", choices=["monitor", "enforce"])
     sv = sub.add_parser("serve")
-    sv.add_argument("--host", default="0.0.0.0")
+    sv.add_argument("--host", default="0.0.0.0")  # nosec B104
     sv.add_argument("--port", type=int, default=8080)
     vf = sub.add_parser("verify", help="verify a tenant's audit chain directly from the database")
     vf.add_argument("--tenant", required=True)
@@ -46,7 +47,14 @@ def main() -> None:
     tw.add_argument("file", nargs="?", help="import: KEV JSON, OSV record(s), or an OSV export zip (malware only)")
     tw.add_argument("--tenant", help="brief: which tenant")
     tw.add_argument("--days", type=int, default=7)
+    se = sub.add_parser("sectors", help="list sector packs; --demo shows what each one redacts")
+    se.add_argument("--demo", action="store_true", help="redact each sector's sample prompt and print before/after")
+    se.add_argument("--sector", help="only this sector")
     a = p.parse_args()
+
+    if a.cmd == "sectors":
+        sectors_cmd(a)
+        return
 
     if a.cmd == "redteam":
         from .redteam import main as redteam_main
@@ -90,6 +98,22 @@ def threats(db, a) -> None:
         if tenant is None:
             raise SystemExit("give an existing tenant with --tenant")
         print(tw.brief(db, tenant, a.days), end="")
+
+
+def sectors_cmd(a) -> None:
+    from .classify import Vault
+    from .sectors import SECTORS
+    ids = [a.sector] if a.sector else list(SECTORS)
+    for sid in ids:
+        if sid not in SECTORS:
+            raise SystemExit(f"unknown sector {sid!r}; choose from {', '.join(SECTORS)}")
+        s = SECTORS[sid]
+        print(f"\n== {s.id}: {s.title}\n   for:    {s.who}\n   data:   {s.data}")
+        print(f"   detect: {', '.join(sorted({d.kind for d in s.detectors}))}")
+        print(f"   packs:  {', '.join(s.packs)}")
+        if a.demo:
+            v = Vault(sectors=[sid], regions=["in", "us"])
+            print(f"   before: {s.sample}\n   model:  {v.tokenize(s.sample)}")
 
 
 def shadow_scan(a) -> None:

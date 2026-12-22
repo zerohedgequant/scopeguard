@@ -1,0 +1,96 @@
+# Production single-VM stack: ScopeGuard + Postgres + Caddy (TLS) + nightly backups.
+#
+#   cp .env.example .env          # then edit every CHANGE_ME
+#   docker compose up -d
+#   docker compose exec scopeguard python -m scopeguard init-tenant --name "Your NBFC"
+#
+# Only Caddy publishes ports. ScopeGuard and Postgres sit on an internal network.
+name: scopeguard
+
+x-hardening: &hardening
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: {max-size: "20m", max-file: "5"}
+
+services:
+  scopeguard:
+    <<: *hardening
+    # Pin to a release, and prefer the digest printed in the release notes:
+    # ghcr.io/zerohedgequant/scopeguard:0.2.0@sha256:...
+    image: ${SCOPEGUARD_IMAGE:-ghcr.io/zerohedgequant/scopeguard}:${SCOPEGUARD_VERSION:?set SCOPEGUARD_VERSION in .env}
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: [/tmp]
+    environment:
+      SCOPEGUARD_DB_URL: postgresql+psycopg://scopeguard:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/scopeguard
+      SCOPEGUARD_UPSTREAM_ALLOWLIST: ${SCOPEGUARD_UPSTREAM_ALLOWLIST:?set SCOPEGUARD_UPSTREAM_ALLOWLIST}
+      SCOPEGUARD_SWEEP_SECONDS: ${SCOPEGUARD_SWEEP_SECONDS:-60}
+      SCOPEGUARD_NER: ${SCOPEGUARD_NER:-rules}
+      SCOPEGUARD_BOOTSTRAP_TOKEN: ${SCOPEGUARD_BOOTSTRAP_TOKEN:-}
+      SCOPEGUARD_OPENAI_API_KEY: ${SCOPEGUARD_OPENAI_API_KEY:-}
+      SCOPEGUARD_ANTHROPIC_API_KEY: ${SCOPEGUARD_ANTHROPIC_API_KEY:-}
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [internal, egress]
+    deploy:
+      resources:
+        limits: {memory: 1g}
+
+  postgres:
+    <<: *hardening
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: scopeguard
+      POSTGRES_USER: scopeguard
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scopeguard -d scopeguard"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+
+  caddy:
+    <<: *hardening
+    image: caddy:2-alpine
+    ports: ["443:443", "80:80"]
+    environment:
+      SCOPEGUARD_DOMAIN: ${SCOPEGUARD_DOMAIN:?set SCOPEGUARD_DOMAIN}
+      # "internal" = Caddy's own CA (private network). Use an email address for a public Let's Encrypt cert.
+      SCOPEGUARD_TLS: ${SCOPEGUARD_TLS:-internal}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on: [scopeguard]
+    networks: [internal, egress]
+
+  backup:
+    <<: *hardening
+    image: postgres:16-alpine
+    environment:
+      PGHOST: postgres
+      PGUSER: scopeguard
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PGDATABASE: scopeguard
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - ./backup.sh:/backup.sh:ro
+      - ${BACKUP_DIR:-./backups}:/backups
+    entrypoint: ["/bin/sh", "/backup.sh"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [internal]
+
+networks:
+  internal: {internal: true}   # no route out: Postgres and backups can't reach the internet
+  egress: {}                   # ScopeGuard -> MCP servers / LLM provider / Slack; Caddy -> ACME
+
+volumes:
+  pgdata: {}
+  caddydata: {}
+  caddyconfig: {}

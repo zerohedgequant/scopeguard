@@ -84,6 +84,11 @@ class Tenant(Base):
     # Security analyst (analyst.py): rules (default: nothing leaves this server) | model (a Claude model
     # investigates; personal data is swapped for placeholders before it is sent).
     analyst_mode: Mapped[str] = mapped_column(String, default="rules")
+    # Which country PII packs run on content and prompts (detectors.REGIONS); NULL = India only.
+    pii_regions: Mapped[list | None] = mapped_column(JSON, nullable=True, default=lambda: ["in"])
+    # Which sector packs run (sectors.SECTORS: lending, health, insurance, retail, telecom, hr, saas).
+    # Empty = base and country detectors only.
+    sectors: Mapped[list | None] = mapped_column(JSON, nullable=True, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -607,11 +612,12 @@ def upgrade_schema(engine) -> list[str]:
             for col in table.columns:
                 if col.name in have:
                     continue
+                # Names come from our own SQLAlchemy models, never from input.
                 ddl = f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'
-                conn.execute(text(ddl))
+                conn.execute(text(ddl))  # nosec B608
                 default = col.default.arg if col.default is not None and not callable(col.default.arg) else None
                 if default is not None:
-                    conn.execute(text(f"UPDATE {table.name} SET {col.name} = :v"), {"v": default})
+                    conn.execute(text(f"UPDATE {table.name} SET {col.name} = :v"), {"v": default})  # nosec B608
                 added.append(f"{table.name}.{col.name}")
     return added
 

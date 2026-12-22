@@ -1,0 +1,141 @@
+# Cut a release: bump versions (docs/RELEASING.md), merge, then
+#   git tag v0.3.0 && git push origin v0.3.0
+# Publishes a signed multi-arch image + SBOM + provenance to GHCR, the Helm chart as an OCI
+# artifact, and a GitHub Release whose notes carry the image digest and the verify command.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  CHARTS: oci://ghcr.io/${{ github.repository_owner }}/charts
+  TRIVY_IMAGE: aquasec/trivy:0.69.3@sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python scripts/check_version.py "${GITHUB_REF_NAME}"
+      - id: v
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - run: pip install -e ".[dev,postgres]"
+      - run: pytest -q
+      - run: pip-audit --skip-editable
+      - run: bandit -q -r scopeguard -ll
+
+  image:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write    # push to GHCR
+      id-token: write    # keyless cosign signing via GitHub OIDC
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true                 # SBOM attestation attached to the image
+          provenance: mode=max       # SLSA build provenance attached to the image
+          build-args: |
+            VERSION=${{ needs.verify.outputs.version }}
+            REVISION=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.verify.outputs.version }}
+            ${{ env.IMAGE }}:latest
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign image (keyless, Sigstore)
+        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+      - name: Scan the published image (fail on fixable critical)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker pull "${IMAGE}@${{ steps.build.outputs.digest }}"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" image \
+            --scanners vuln --ignore-unfixed --severity CRITICAL --exit-code 1 "${IMAGE}@${{ steps.build.outputs.digest }}"
+      - name: SBOM file for the release page (CycloneDX)
+        run: |
+          mkdir -p out
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$PWD/out:/out" "$TRIVY_IMAGE" image \
+            --format cyclonedx --output /out/scopeguard-${{ needs.verify.outputs.version }}.cdx.json \
+            "${IMAGE}@${{ steps.build.outputs.digest }}"
+      - uses: actions/upload-artifact@v4
+        with: {name: sbom, path: out/}
+
+  chart:
+    needs: [verify, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          mkdir -p out && helm package deploy/helm/scopeguard -d out
+          helm push out/scopeguard-${{ needs.verify.outputs.version }}.tgz "$CHARTS"
+      - uses: actions/upload-artifact@v4
+        with: {name: chart, path: out/}
+
+  github-release:
+    needs: [verify, image, chart]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0}
+      - uses: actions/download-artifact@v4
+        with: {path: dist, merge-multiple: true}
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V: ${{ needs.verify.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat > notes.md <<NOTES
+          ## Install
+
+          Image (pin the digest): \`${IMAGE}:${V}@${DIGEST}\`
+
+          Helm: \`helm install sg ${CHARTS}/scopeguard --version ${V} --set image.digest=${DIGEST}\`
+
+          Compose: set \`SCOPEGUARD_VERSION=${V}\` in \`deploy/compose/.env\`.
+
+          ## Verify before you deploy
+
+          \`\`\`
+          cosign verify ${IMAGE}@${DIGEST} \\
+            --certificate-identity-regexp '^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v' \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          \`\`\`
+
+          SBOM (CycloneDX) and checksums are attached below. Provenance and an SBOM attestation are also attached to the image itself (\`docker buildx imagetools inspect ${IMAGE}@${DIGEST} --format '{{json .Provenance}}'\`).
+
+          ## Changes
+          NOTES
+          git log --pretty='- %s' "$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || git rev-list --max-parents=0 HEAD)"..HEAD >> notes.md || true
+          gh release create "$GITHUB_REF_NAME" dist/* --title "ScopeGuard $V" --notes-file notes.md --verify-tag
